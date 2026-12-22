@@ -1,7 +1,9 @@
+import { saveImage } from "./server/images";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { ServerAnnotationStore } from "./server/store";
 import {
   listAnnotationsRpc,
+  saveImageRpc,
   searchAnnotationsRpc,
   syncAnnotationsRpc,
 } from "./shared/annotations";
@@ -9,6 +11,7 @@ import {
 export default function contribute(server: PluginServerContext) {
   const store = new ServerAnnotationStore();
 
+  server.handle(saveImageRpc, ({ data }) => saveImage(data));
   server.handle(searchAnnotationsRpc, async (input) => store.search(input));
   server.handle(syncAnnotationsRpc, async (input) => store.sync(input));
   server.handle(listAnnotationsRpc, async (input) => store.list(input));

@@ -305,3 +305,68 @@ describe("client/store", () => {
     expect(store.resolveFocusedAgentId()).toBe("agt_a");
   });
 });
+
+import { ImageDraft } from "../client/images";
+import { saveImage } from "../server/images";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+
+describe("annotation images", () => {
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  it("pastes, previews, removes and sends only saved image paths under the right quote", async () => {
+    const dir = mkdtempSync(homedir() + "/.local/share/ucc/work/annotation-image-");
+    const original = globalThis.FileReader;
+    try {
+      globalThis.FileReader = class {
+        readAsDataURL() { this.result = "data:image/png;base64," + png; this.onload(); }
+      };
+      const mock = createMockComposer();
+      const store = new AnnotationStore({ getComposers: () => [mock.composer], upload: data => saveImage(data, dir) });
+      const draft = new ImageDraft(store, () => {});
+      let prevented = 0;
+      const paste = files => draft.paste({ clipboardData: { files }, preventDefault() { prevented++; }, stopPropagation() {} });
+      paste([]);
+      expect(prevented).toBe(0);
+      paste([{type:"image/svg+xml",size:10}]);
+      expect(draft.error).toContain("PNG");
+      const file = { type: "image/png", size: 68 };
+      paste([file,file,file]);
+      expect(prevented).toBe(2);
+      draft.remove(draft.items[1]);
+      const images = await new Promise(resolve => draft.save(resolve));
+      expect(images).toHaveLength(2);
+      expect(store.preview(images[0])).toContain(png);
+      expect(readFileSync(images[0].path).toString("base64")).toBe(png);
+      expect(statSync(images[0].path).mode & 0o777).toBe(0o600);
+      const agentId = "agt_1";
+      store.addAnnotation({agentId, selectedText:"first",comment:"plain"});
+      const item = store.addAnnotation({agentId, selectedText:"second",comment:"",images});
+      const prompt = () => mock.getAttachments()[0].item.text;
+      expect(prompt()).toContain("2. Selected text:\n> second\nImage 2.1");
+      expect(prompt()).toContain(images[1].path);
+      expect(prompt()).not.toContain(png);
+      store.updateAnnotation(agentId,item.id,"edited",[images[0]]);
+      expect(prompt()).not.toContain(images[1].path);
+      expect(prompt()).toContain(images[0].path);
+      store.updateAnnotation(agentId,item.id,"edited",[]);
+      expect(prompt()).not.toContain(images[0].path);
+      await expect(saveImage("dGV4dA==",dir)).rejects.toThrow();
+    } finally {
+      globalThis.FileReader = original;
+      rmSync(dir, {recursive:true,force:true});
+    }
+  });
+  it("keeps the draft on upload failure and allows retry", async () => {
+    let calls = 0;
+    const store = new AnnotationStore({getComposers: () => [], upload: async () => {
+      if (++calls === 1) throw new Error("offline");
+      return {path:"/saved.png"};
+    }});
+    const draft = new ImageDraft(store, () => {});
+    draft.items.push({url:"data:image/png;base64," + png});
+    draft.save(() => { throw new Error("unexpected save"); });
+    await Bun.sleep(0);
+    expect(draft.error).toContain("failed");
+    expect(await new Promise(resolve => draft.save(resolve))).toEqual([{path:"/saved.png"}]);
+  });
+});

@@ -1,3 +1,4 @@
+import { ImageDraft } from "./images";
 import { Platform } from "react-native";
 import {
   formatAnnotationCountLabel,
@@ -562,6 +563,62 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   }
 
   const { win, doc } = globals;
+  function imageStrip(parent: WebElement, input: WebElement | null, images?: Annotation["images"], reposition?: () => void) {
+    const strip = doc.createElement("div");
+    strip.setAttribute(UI_ATTR, "true");
+    setStyles(strip, { gap: "6px", flexWrap: "wrap", alignItems: "center", fontSize: "12px",
+      color: getPalette(store).foreground, padding: "4px 0" });
+    parent.appendChild(strip);
+    const draft = new ImageDraft(store, render, images);
+    function render() {
+      strip.textContent = "";
+      strip.style.display = draft.items.length || draft.error ? "flex" : "none";
+      draft.items.forEach((item, i) => {
+        const tile = doc.createElement("div");
+        setStyles(tile, { position: "relative", width: "52px", height: "48px" });
+        if (item.url) {
+          const img = doc.createElement("img");
+          img.setAttribute("src", item.url);
+          img.setAttribute("alt", `Image ${i + 1}`);
+          setStyles(img, { width: "100%", height: "100%", objectFit: "cover", borderRadius: "8px" });
+          tile.appendChild(img);
+        } else {
+          tile.textContent = item.saved ? `Image ${i + 1}` : "…";
+        }
+        if (input && !draft.saving) {
+          const remove = doc.createElement("button");
+          remove.setAttribute("type", "button");
+          remove.setAttribute("aria-label", `Remove image ${i + 1}`);
+          remove.textContent = "×";
+          setStyles(remove, { position: "absolute", top: "-3px", right: "-3px", width: "18px",
+            height: "18px", padding: "0", borderRadius: "50%", cursor: "pointer",
+            background: "#222", border: "1px solid #fff", color: "#fff", lineHeight: "14px" });
+          remove.addEventListener("click", e => {
+            e.stopPropagation();
+            draft.remove(item);
+            input.focus();
+          });
+          tile.appendChild(remove);
+        }
+        strip.appendChild(tile);
+      });
+      if (draft.saving || draft.error) {
+        const status = doc.createElement("span");
+        status.setAttribute("role", "status");
+        status.textContent = draft.error || "Uploading…";
+        strip.appendChild(status);
+      }
+      if (input) {
+        if (draft.saving) input.setAttribute("readonly", "");
+        else input.removeAttribute("readonly");
+      }
+      if (strip.isConnected) reposition?.();
+    }
+    input?.addEventListener("paste", draft.paste, true);
+    render();
+    return draft;
+  }
+
   const rangesByAnnotationId = new Map<string, WebRange>();
   const animatedBadgeIds = new Set<string>();
 
@@ -958,7 +1015,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         const editor = doc.createElement("textarea");
         editor.setAttribute(UI_ATTR, "true");
         editor.value = annotation.comment;
-        editor.placeholder = "Add an optional comment...";
+        editor.placeholder = "Add a comment or paste an image…";
         editor.rows = 2;
         setStyles(editor, {
           width: "100%",
@@ -985,11 +1042,12 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
           marginTop: "6px",
         });
 
-        const saveEdit = () => {
+        const saveEdit = () => pictures.save(images => {
+          if (!editor.isConnected) return;
           const val = editor.value ?? "";
           hoverEditingId = null;
-          store.updateAnnotation(agentId, annotation.id, val);
-        };
+          store.updateAnnotation(agentId, annotation.id, val, images);
+        });
 
         const cancelBtn = doc.createElement("button");
         cancelBtn.setAttribute(UI_ATTR, "true");
@@ -1054,6 +1112,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         editBtns.appendChild(cancelBtn);
         editBtns.appendChild(saveBtn);
         body.appendChild(editor);
+        const pictures = imageStrip(body, editor, annotation.images);
         body.appendChild(editBtns);
         focusTargets.push(editor);
       } else if (trimmedComment.length > 0) {
@@ -1070,6 +1129,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         body.appendChild(commentEl);
       }
 
+      if (!isEditing && annotation.images?.length) imageStrip(body, null, annotation.images);
       const actions = doc.createElement("div");
       actions.setAttribute(UI_ATTR, "true");
       setStyles(actions, {
@@ -1185,7 +1245,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       const currentList = store.getAnnotations(hoverAgentId);
       if (currentList.length === 0 || hoverAnchorEl.isConnected === false) {
         closeHoverCard(true);
-      } else {
+      } else if (!hoverEditingId) {
         renderHoverCard(hoverAgentId, hoverAnchorEl, { animate: false });
       }
     }
@@ -1423,7 +1483,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     const textarea = doc.createElement("textarea");
     textarea.setAttribute(UI_ATTR, "true");
     textarea.value = annotation.comment;
-    textarea.placeholder = "Add an optional comment...";
+    textarea.placeholder = "Add a comment or paste an image…";
     textarea.rows = 2;
     setStyles(textarea, {
       width: "100%",
@@ -1448,10 +1508,11 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       gap: "8px",
     });
 
-    const saveComment = () => {
-      store.updateAnnotation(agentId, annotation.id, textarea.value ?? "");
+    const saveComment = () => pictures.save(images => {
+      if (badgeCardEl !== card) return;
+      store.updateAnnotation(agentId, annotation.id, textarea.value ?? "", images);
       closeBadgeCard();
-    };
+    });
 
     const saveBtn = doc.createElement("button");
     saveBtn.setAttribute(UI_ATTR, "true");
@@ -1489,10 +1550,12 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     card.appendChild(quote);
     card.appendChild(commentLabel);
     card.appendChild(textarea);
+    const reposition = () => positionFloatingAboveRect(card, badgeRect, 320,
+      card.getBoundingClientRect().height || 210, { gap: 10, align: "left" });
+    const pictures = imageStrip(card, textarea, annotation.images, reposition);
     card.appendChild(footer);
-
-    positionFloatingAboveRect(card, badgeRect, 320, 210, { gap: 10, align: "left" });
     floatingLayer.appendChild(card);
+    reposition();
     badgeCardEl = card;
     win.setTimeout(() => textarea.focus(), 0);
   }
@@ -1529,7 +1592,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     const input = doc.createElement("textarea");
     input.setAttribute(UI_ATTR, "true");
     input.className = "pa-comment-input";
-    input.placeholder = "Add an optional comment...";
+    input.placeholder = "Add a comment or paste an image…";
     input.rows = 1;
     input.value = initialComment;
     setStyles(input, {
@@ -1569,13 +1632,14 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     };
     input.addEventListener("input", autoResize);
 
-    const submit = () => {
-      if (!pendingDraft) return;
+    const submit = () => pictures.save(images => {
+      if (pendingDraft !== draft) return;
       const current = pendingDraft;
       const created = store.addAnnotation({
         agentId: current.agentId,
         selectedText: current.selectedText,
         comment: input.value ?? "",
+        images,
         contextBefore: current.contextBefore,
         contextAfter: current.contextAfter,
       });
@@ -1583,7 +1647,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       closeCommentBar();
       const sel = win.getSelection();
       sel?.removeAllRanges();
-    };
+    });
 
     const submitBtn = doc.createElement("button");
     submitBtn.setAttribute(UI_ATTR, "true");
@@ -1628,7 +1692,12 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       }
     });
 
-    bar.appendChild(input);
+    const field = doc.createElement("div");
+    setStyles(field, { flex: "1", minWidth: "0" });
+    setStyles(input, { width: "100%" });
+    field.appendChild(input);
+    const pictures = imageStrip(field, input, [], scheduleRenderOverlays);
+    bar.appendChild(field);
     bar.appendChild(submitBtn);
 
     // Left-align the comment bar with the start of the selected text (clamped to viewport).

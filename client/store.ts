@@ -11,6 +11,7 @@ import {
   formatAnnotationsForPrompt,
   parseAttachmentAgentId,
   syncAnnotationsRpc,
+  saveImageRpc,
   type Annotation,
 } from "../shared/annotations";
 
@@ -18,6 +19,7 @@ export interface AddAnnotationInput {
   agentId: string;
   selectedText: string;
   comment: string;
+  images?: Annotation["images"];
   contextBefore?: string;
   contextAfter?: string;
 }
@@ -42,6 +44,7 @@ export interface AnnotationStoreDeps {
   getComposers: PluginClientContext["composers"];
   getWorkspaceLayout?: PluginClientContext["workspaceLayout"];
   syncToDaemon?: (agentId: string, annotations: Annotation[]) => Promise<unknown>;
+  upload?: (data: string) => Promise<{ path: string }>;
   getLocationHint?: () => string;
 }
 
@@ -58,6 +61,19 @@ export class AnnotationStore {
 
   constructor(deps: AnnotationStoreDeps) {
     this.deps = deps;
+  }
+
+  private previews = new WeakMap<{ path: string }, string>();
+
+  preview(image: { path: string }) {
+    return this.previews.get(image);
+  }
+
+  async uploadImage(url: string) {
+    if (!this.deps.upload) throw new Error("Image upload unavailable");
+    const image = await this.deps.upload(url.slice(url.indexOf(",") + 1));
+    this.previews.set(image, url);
+    return image;
   }
 
   subscribe = (listener: Listener): (() => void) => {
@@ -186,6 +202,7 @@ export class AnnotationStore {
       agentId: input.agentId,
       selectedText,
       comment: input.comment.trim(),
+      images: input.images,
       createdAt: now,
       updatedAt: now,
       contextBefore: input.contextBefore,
@@ -198,13 +215,14 @@ export class AnnotationStore {
     return annotation;
   }
 
-  updateAnnotation(agentId: string, annotationId: string, comment: string): Annotation | null {
+  updateAnnotation(agentId: string, annotationId: string, comment: string, images?: Annotation["images"]): Annotation | null {
     const current = this.getAnnotations(agentId);
     const index = current.findIndex((item) => item.id === annotationId);
     if (index === -1) return null;
     const updated: Annotation = {
       ...current[index],
       comment: comment.trim(),
+      images: images ?? current[index].images,
       updatedAt: Date.now(),
     };
     const next = Object.freeze([
@@ -521,6 +539,7 @@ export function createClientAnnotationStore(
   return new AnnotationStore({
     getComposers: (selector) => client.composers(selector),
     getWorkspaceLayout: (workspaceId) => client.workspaceLayout(workspaceId),
+    upload: (data) => client.rpc(saveImageRpc, { data }),
     syncToDaemon: (agentId, annotations) =>
       client.rpc(syncAnnotationsRpc, { agentId, annotations }),
     getLocationHint,

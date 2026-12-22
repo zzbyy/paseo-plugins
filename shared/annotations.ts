@@ -10,11 +10,20 @@ export const ANNOTATION_ATTACHMENT_SOURCE_ID = "annotations";
 export const ANNOTATION_ATTACHMENT_PREFIX = "paseo-annotations:";
 export const ANNOTATION_RESOURCE_TYPE = "annotations";
 
+export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+export const MAX_IMAGES = 4;
+export const saveImageRpc = defineRpc({
+  name: "annotations.image",
+  input: z.object({ data: z.string().min(1).max(4 * Math.ceil(MAX_IMAGE_BYTES / 3)) }),
+  output: z.object({ path: z.string().min(1) }),
+});
+
 export const AnnotationSchema = z.object({
   id: z.string().min(1),
   agentId: z.string().min(1),
   selectedText: z.string().min(1),
   comment: z.string(),
+  images: z.array(z.object({ path: z.string().min(1) })).max(MAX_IMAGES).optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
   contextBefore: z.string().optional(),
@@ -105,6 +114,9 @@ export function formatAnnotationsForPrompt(annotations: readonly Annotation[]): 
     const trimmedComment = item.comment.trim();
     if (trimmedComment.length > 0) {
       lines.push("User comment:", trimmedComment);
+    }
+    for (const [i, image] of (item.images ?? []).entries()) {
+      lines.push(`Image ${idx + 1}.${i + 1} (open this local file): ${image.path}`);
     }
     return lines.join("\n");
   });

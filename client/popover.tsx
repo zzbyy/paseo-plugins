@@ -1,14 +1,45 @@
+import { ImageDraft } from "./images";
 import type { PluginButtonContentProps, PluginHostProps } from "@getpaseo/plugin/client";
 import { useComposers, usePaseo } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Image, Platform, Pressable, Text, View } from "react-native";
 import {
   ANNOTATION_ATTACHMENT_SOURCE_ID,
   formatAnnotationCountLabel,
   type Annotation,
 } from "../shared/annotations";
 import { useAgentAnnotations, type AnnotationStore } from "./store";
+
+function bindPaste(draft: ImageDraft) {
+  return (node: unknown) => {
+    if (!node || Platform.OS !== "web") return;
+    const el = node as { addEventListener: Function; removeEventListener: Function };
+    el.addEventListener("paste", draft.paste, true);
+    return () => el.removeEventListener("paste", draft.paste, true);
+  };
+}
+
+function Pictures({ draft, color, editable = false }: { draft: ImageDraft; color: string; editable?: boolean }) {
+  if (!draft.items.length && !draft.error) return null;
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+      {draft.items.map((item, i) => (
+        <View key={i}>
+          {item.url ? <Image source={{ uri: item.url }} style={{ width: 56, height: 52, borderRadius: 8 }} />
+            : <Text style={{ color }}>Image {i + 1}</Text>}
+          {editable && !draft.saving && (
+            <Pressable accessibilityLabel={`Remove image ${i + 1}`} onPress={() => draft.remove(item)}
+              style={{ position: "absolute", top: 0, right: 0, backgroundColor: "#222", borderRadius: 10, width: 20 }}>
+              <Text style={{ color: "white", textAlign: "center" }}>×</Text>
+            </Pressable>
+          )}
+        </View>
+      ))}
+      {draft.error || draft.saving ? <Text style={{ color }}>{draft.error || "Uploading…"}</Text> : null}
+    </View>
+  );
+}
 
 interface RecentSnippet {
   id: string;
@@ -38,6 +69,10 @@ export function AnnotationsListView({
   const paseo = usePaseo();
   const toast = useToast();
 
+  const [, redraw] = useState(0);
+  const newDraft = (images?: Annotation["images"]) => new ImageDraft(store, () => redraw(n => n + 1), images);
+  const [manual, setManual] = useState(() => newDraft());
+  const [edit, setEdit] = useState(() => newDraft());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingComment, setEditingComment] = useState("");
   const [addingManual, setAddingManual] = useState(false);
@@ -317,15 +352,16 @@ export function AnnotationsListView({
   }, [theme, layout.compact, compactSurface]);
 
   const startEdit = (item: Annotation) => {
+    setEdit(newDraft(item.images));
     setEditingId(item.id);
     setEditingComment(item.comment);
   };
 
-  const saveEdit = (itemId: string) => {
-    store.updateAnnotation(agentId, itemId, editingComment);
+  const saveEdit = (itemId: string) => edit.save(images => {
+    store.updateAnnotation(agentId, itemId, editingComment, images);
     setEditingId(null);
     setEditingComment("");
-  };
+  });
 
   const handleManualAdd = () => {
     const trimmed = manualText.trim();
@@ -333,15 +369,18 @@ export function AnnotationsListView({
       toast.error("Enter or pick the text you want to annotate.");
       return;
     }
-    store.addAnnotation({
-      agentId,
-      selectedText: trimmed,
-      comment: manualComment,
+    manual.save(images => {
+      store.addAnnotation({
+        agentId,
+        selectedText: trimmed,
+        comment: manualComment,
+        images,
+      });
+      setManualText("");
+      setManualComment("");
+      setAddingManual(false);
+      toast.show("Annotation added", { variant: "success" });
     });
-    setManualText("");
-    setManualComment("");
-    setAddingManual(false);
-    toast.show("Annotation added", { variant: "success" });
   };
 
   const handleInsertIntoPrompt = async () => {
@@ -379,7 +418,8 @@ export function AnnotationsListView({
             accessibilityRole="button"
             accessibilityLabel="Add annotation manually"
             style={styles.ghostBtn}
-            onPress={() => setAddingManual((prev) => !prev)}
+            disabled={manual.saving}
+            onPress={() => { setManual(newDraft()); setAddingManual(!addingManual); }}
           >
             <Icon name={addingManual ? "X" : "Plus"} size={13} color={theme.colors.foreground} />
             <Text style={styles.ghostBtnText}>{addingManual ? "Cancel" : "Add"}</Text>
@@ -431,17 +471,21 @@ export function AnnotationsListView({
           />
           <Text style={styles.sectionLabel}>User comment (optional)</Text>
           <TextInput
+            ref={bindPaste(manual)}
+            editable={!manual.saving}
             value={manualComment}
             onChangeText={setManualComment}
-            placeholder="Add an optional comment..."
+            placeholder={Platform.OS === "web" ? "Add a comment or paste an image…" : "Add an optional comment..."}
             placeholderTextColor={theme.colors.foregroundMuted}
             multiline
             style={styles.input}
           />
+          <Pictures draft={manual} color={theme.colors.foreground} editable />
           <View style={styles.editActions}>
             <Pressable
               accessibilityRole="button"
               style={styles.secondaryBtn}
+              disabled={manual.saving}
               onPress={() => setAddingManual(false)}
             >
               <Text style={styles.secondaryBtnText}>Cancel</Text>
@@ -481,6 +525,7 @@ export function AnnotationsListView({
                     <View style={styles.iconActions}>
                       <Pressable
                         accessibilityRole="button"
+                        disabled={edit.saving}
                         accessibilityLabel={`Edit annotation ${idx + 1}`}
                         style={styles.iconBtn}
                         onPress={() =>
@@ -516,24 +561,31 @@ export function AnnotationsListView({
                       {item.selectedText}
                     </Text>
 
+                    {!isEditing && item.images?.length ? (
+                      <Pictures draft={newDraft(item.images)} color={theme.colors.foreground} />
+                    ) : null}
                     {isEditing || item.comment.length > 0 ? (
                       <Text style={styles.sectionLabel}>User comment:</Text>
                     ) : null}
                     {isEditing ? (
                       <View style={{ gap: 6 }}>
                         <TextInput
+                          ref={bindPaste(edit)}
+                          editable={!edit.saving}
                           value={editingComment}
                           onChangeText={setEditingComment}
-                          placeholder="Add an optional comment..."
+                          placeholder={Platform.OS === "web" ? "Add a comment or paste an image…" : "Add an optional comment..."}
                           placeholderTextColor={theme.colors.foregroundMuted}
                           multiline
                           autoFocus
                           style={styles.input}
                         />
+                        <Pictures draft={edit} color={theme.colors.foreground} editable />
                         <View style={styles.editActions}>
                           <Pressable
                             accessibilityRole="button"
                             style={styles.secondaryBtn}
+                            disabled={edit.saving}
                             onPress={() => setEditingId(null)}
                           >
                             <Text style={styles.secondaryBtnText}>Cancel</Text>
