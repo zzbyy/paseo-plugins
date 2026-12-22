@@ -22,7 +22,7 @@ const PASEO_HOME = process.env.PASEO_HOME || join(homedir(), ".paseo");
 const CONFIG_PATH = join(PASEO_HOME, "config.json");
 const STATE_DIR = join(homedir(), ".local", "state", "paseo-annotation");
 const STATE_PATH = join(STATE_DIR, "ensure-status.json");
-const LOCK_PATH = "/tmp/paseo-annotation-ensure.lock";
+const LOCK_PATH = join(PASEO_HOME, ".annotation-ensure.lock");
 
 const args = new Set(process.argv.slice(2));
 const DRY_RUN = args.has("--dry-run");
@@ -141,6 +141,8 @@ function main() {
     );
   }
 
+  // emit() exits synchronously, bypassing finally.
+  process.once("exit", releaseLock);
   try {
     const report = {
       checkedAt: new Date().toISOString(),
@@ -215,6 +217,23 @@ function main() {
     report.daemonReachable = true;
 
     let entry = findPluginEntry(parsePluginList(lsBefore.stdout), PLUGIN_ID);
+    // A fleet restart or a failed reload can leave the daemon behind the file.
+    // Reapply the global switch before trying any plugin-level operation.
+    if (!report.changed && (!entry || (entry.enabled !== false && entry.status === "disabled"))) {
+      report.actions.push("reload_global_config");
+      report.changed = true;
+      if (!DRY_RUN) {
+        const reload = runPaseo(["reload", "--json"], 20_000);
+        const refreshed = reload.ok ? runPaseo(["plugin", "ls", "--json"], 20_000) : reload;
+        if (!refreshed.ok) {
+          report.status = "error";
+          report.pluginError = refreshed.stderr || refreshed.stdout;
+          writeStatus(report);
+          emit(report, 1);
+        }
+        entry = findPluginEntry(parsePluginList(refreshed.stdout), PLUGIN_ID);
+      }
+    }
     if (entry) {
       report.pluginInstalled = true;
       report.pluginEnabled = entry.enabled !== false;
