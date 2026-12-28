@@ -26,7 +26,7 @@ export default function contribute(client: PluginClientContext) {
 
   const AnnotationPopover = createAnnotationPopoverComponent(store);
   const AnnotationPanel = createAnnotationPanelComponent(store);
-  const AnnotationComposerSync = createComposerSyncComponent(store);
+  const AnnotationComposerSync = createComposerSyncComponent(store, webOverlay.refresh);
 
   client.addAttachmentSource(annotationsAttachmentSource);
   client.addComposerItem({

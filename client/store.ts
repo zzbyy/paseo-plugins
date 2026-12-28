@@ -328,7 +328,11 @@ export class AnnotationStore {
     if (previouslySeenAgentId) {
       const state = this.attachmentStateByAgent.get(previouslySeenAgentId);
       if (state && state.confirmedInComposer && state.syncDepth === 0) {
-        this.clearForAgent(previouslySeenAgentId, { skipComposerRemove: true });
+        // A reused composer may now show a different agent's empty draft.
+        const [owner] = this.deps.getComposers({ agentId: previouslySeenAgentId });
+        if (owner && !owner.attachments.some(att => att.item.id === state.attachedItemId)) {
+          this.clearForAgent(previouslySeenAgentId, { skipComposerRemove: true });
+        }
       }
     }
     return null;

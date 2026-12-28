@@ -30,6 +30,7 @@ interface WebNode {
 
 interface WebElement extends WebNode {
   tagName: string;
+  checkVisibility?(options: { opacityProperty: boolean; visibilityProperty: boolean }): boolean;
   style: WebStyle;
   className: string;
   innerHTML: string;
@@ -808,6 +809,12 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   }
 
   function getClippedRects(range: WebRange): WebRect[] {
+    // Paseo can keep inactive transcripts mounted with measurable DOM ranges.
+    const source = nodeToElement(range.startContainer);
+    if (!source || source.closest('[hidden], [inert], [aria-hidden="true"]') ||
+        source.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) {
+      return [];
+    }
     const raw = range.getClientRects();
     if (!raw || raw.length === 0) return [];
     const scroller = findScrollContainer(win, range.commonAncestorContainer);
@@ -1214,6 +1221,8 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     }
   }
 
+  let renderedAgentId: string | null = null;
+
   function renderOverlays(): void {
     if (disposed) return;
     rafId = null;
@@ -1222,6 +1231,18 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     clearElement(badgesLayer);
 
     const palette = getPalette(store);
+
+    const focusedAgentId = store.resolveFocusedAgentId();
+    if (renderedAgentId !== focusedAgentId || !focusedAgentId) {
+      renderedAgentId = focusedAgentId;
+      closeSelectionPill(true);
+      closeBadgeCard(true);
+      closeHoverCard(true);
+      rangesByAnnotationId.clear();
+      animatedBadgeIds.clear();
+    }
+    if (pendingDraft && pendingDraft.agentId !== focusedAgentId) closeCommentBar(true);
+    if (!focusedAgentId) return;
 
     // 1. Render temporary highlight for active comment draft.
     if (pendingDraft && isRangeLive(pendingDraft.range)) {
@@ -1251,9 +1272,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     }
 
     // 3. Render persistent highlights + numbered blue badges for focused agent.
-    const focusedAgentId = store.resolveFocusedAgentId();
-    if (!focusedAgentId) return;
-
     const annotations = store.getAnnotations(focusedAgentId);
     const activeIds = new Set(annotations.map((a) => a.id));
 
@@ -1952,6 +1970,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     scheduleRenderOverlays();
   };
 
+  doc.addEventListener("focusin", scheduleRenderOverlays, true);
   doc.addEventListener("mouseover", onMouseOver, true);
   doc.addEventListener("mouseup", onMouseUp, true);
   doc.addEventListener("mousedown", onMouseDown, true);
@@ -1992,6 +2011,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         win.cancelAnimationFrame(rafId);
         rafId = null;
       }
+      doc.removeEventListener("focusin", scheduleRenderOverlays, true);
       doc.removeEventListener("mouseover", onMouseOver, true);
       doc.removeEventListener("mouseup", onMouseUp, true);
       doc.removeEventListener("mousedown", onMouseDown, true);
