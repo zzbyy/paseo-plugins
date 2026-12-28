@@ -11,11 +11,19 @@ it("hides highlights and badges on New workspace and restores the original sessi
   let hidden = false;
   const listeners = new Map();
   const element = (tagName) => ({
-    tagName, nodeType: 1, style: {}, children: [],
-    appendChild(child) { this.children.push(child); },
+    tagName, nodeType: 1, style: { setProperty() {} }, children: [], handlers: {},
+    getBoundingClientRect: () => ({ left: 0, top: 500, right: 170, bottom: 550, width: 170, height: 50 }),
+    append(...nodes) { nodes.forEach(n => this.appendChild(n)); },
+    prepend(n) { n.parentElement = this; this.children.unshift(n); },
+    replaceChildren() { this.children = []; },
+    focus() {}, removeAttribute() {},
+    appendChild(child) { child.parentElement = this; this.children.push(child); },
     set innerHTML(value) { this.children = []; },
     closest: () => null, checkVisibility: () => !hidden,
-    setAttribute() {}, addEventListener() {}, remove() {},
+    setAttribute() {}, addEventListener(key, fn) { this.handlers[key] = fn; },
+    remove() {
+      if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+    },
   });
   const body = element("BODY");
   const node = { nodeType: 3, parentElement: body, textContent: "quote" };
@@ -35,11 +43,14 @@ it("hides highlights and badges on New workspace and restores the original sessi
   };
   globalThis.window = {
     innerWidth: 800, innerHeight: 600,
+    getComputedStyle: () => ({ overflowY: "auto" }),
+    setTimeout(fn) { fn(); return 1; },
     addEventListener() {}, removeEventListener() {}, cancelAnimationFrame() {},
     requestAnimationFrame(fn) { frame = fn; return 1; },
   };
   const original = {
     context: "agent", attachments: [],
+    removeAttachment() { this.attachments = []; },
     addAttachment(att) { this.attachments.push(att); },
   };
   let focused = original;
@@ -55,7 +66,7 @@ it("hides highlights and badges on New workspace and restores the original sessi
       const draw = frame;
       frame = undefined;
       draw();
-      expect(highlights.children).toHaveLength(count);
+      expect(highlights.children).toHaveLength(0);
       expect(badges.children).toHaveLength(count);
     };
     check(1);
@@ -74,9 +85,52 @@ it("hides highlights and badges on New workspace and restores the original sessi
     hidden = false;
     overlay.refresh();
     check(1);
+
+    const tray = element("div");
+    tray.clientWidth = 600;
+    const pill = element("div");
+    pill.textContent = "4 annotations";
+    pill.closest = selector => selector.includes("attachment-tray") ? tray : null;
+    document.querySelectorAll = () => [pill];
+    const scroll = element("div");
+    Object.assign(scroll, { scrollTop: 1000, clientHeight: 500, scrollHeight: 3000,
+      getBoundingClientRect: () => ({left:0,top:0,bottom:500,right:800,width:800,height:500}) });
+    node.parentElement = scroll;
+    for (const comment of ["second", "third", "fourth"]) {
+      store.addAnnotation({agentId:"a",selectedText:"quote",comment});
+    }
+    check(4);
+    const row = tray.children[0];
+    const more = row.children.at(-1);
+    expect(more.textContent).toBe("+1");
+    more.onclick();
+    const floating = body.children[0].children[3];
+    const list = floating.children[0];
+    expect(list.children.at(-1).textContent).toBe("Remove all");
+    const edit = list.children.filter(n => n.className === "pa-list-row")[3].children[2].children[0];
+    edit.handlers.click({preventDefault(){},stopPropagation(){}});
+    expect(scroll.scrollTop).toBe(800);
+    expect(floating.children).toHaveLength(1);
+    const editor = floating.children[0];
+    expect(editor.children[0].value).toBe("fourth");
+    frame();
+    expect(highlights.children).toHaveLength(1);
+    editor.children.at(-1).children[1].handlers.click();
+    check(4);
+    expect(original.attachments).toHaveLength(1);
   } finally {
     overlay.dispose();
     globalThis.window = oldWindow;
     globalThis.document = oldDocument;
   }
+});
+
+
+import { visibleCards } from "../client/cards";
+
+it("fits two-line cards and reserves the overflow button only when needed", () => {
+  expect(visibleCards(712, [170, 170, 234, 200])).toBe(3);
+  expect(visibleCards(900, [170, 170, 234, 200])).toBe(4);
+  expect(visibleCards(350, [170, 170, 234, 200])).toBe(1);
+  expect(visibleCards(348, [170, 170])).toBe(2);
 });

@@ -1,7 +1,7 @@
+import { createCardRow, cardStyles } from "./cards";
 import { ImageDraft } from "./images";
 import { Platform } from "react-native";
 import {
-  formatAnnotationCountLabel,
   type Annotation,
 } from "../shared/annotations";
 import type { AnnotationStore } from "./store";
@@ -34,6 +34,7 @@ interface WebElement extends WebNode {
   style: WebStyle;
   className: string;
   innerHTML: string;
+  scrollTop: number;
   scrollHeight: number;
   scrollWidth: number;
   clientHeight: number;
@@ -134,6 +135,8 @@ const NODE_FILTER_SHOW_TEXT = 4;
 const CONTEXT_WINDOW_CHARS = 32;
 
 const OVERLAY_STYLES_CSS = `
+.pa-preview {display:none}
+.pa-bubble:hover .pa-preview,.pa-bubble:focus-visible .pa-preview {display:block}
 @keyframes pa-pop-in {
   0% {
     opacity: 0;
@@ -421,47 +424,6 @@ function reanchorAnnotationRange(doc: WebDocument, annotation: Annotation): WebR
   }
 }
 
-/**
- * Finds the compact composer annotation chip/pill under the pointer so hovering it
- * reveals the Codex-style annotation preview card.
- */
-function findHoveredAnnotationChip(
-  win: WebWindow,
-  target: WebNode | null,
-  countLabel: string,
-): WebElement | null {
-  let el = nodeToElement(target);
-  if (!el || el.closest(`[${UI_ATTR}="true"]`)) return null;
-
-  const expected = countLabel.trim().toLowerCase();
-  let best: WebElement | null = null;
-
-  for (let depth = 0; depth < 8 && el; depth += 1) {
-    if (el.tagName === "BODY" || el.tagName === "HTML") break;
-    const text = (el.textContent ?? "").replace(/\s+/g, " ").trim().toLowerCase();
-    if (text.length > 120) {
-      break;
-    }
-    if (text.includes(expected)) {
-      const rect = el.getBoundingClientRect();
-      const isCompact =
-        rect.width >= 44 && rect.width <= 420 && rect.height >= 16 && rect.height <= 64;
-      if (isCompact) {
-        const isInteractive =
-          el.tagName === "BUTTON" ||
-          el.getAttribute("role") === "button" ||
-          el.closest('button, [role="button"]') !== null ||
-          win.getComputedStyle(el).cursor === "pointer";
-        if (isInteractive) {
-          best = el;
-        }
-      }
-    }
-    el = el.parentElement;
-  }
-  return best;
-}
-
 interface Palette {
   isDark: boolean;
   surface: string;
@@ -514,7 +476,7 @@ function getPalette(store: AnnotationStore): Palette {
     accentForeground: colors?.accentForeground ?? "#ffffff",
     danger: colors?.statusDanger ?? "#ef4444",
     highlightFill: isDark ? "rgba(59, 130, 246, 0.30)" : "rgba(59, 130, 246, 0.24)",
-    badgeBg: "#0A84FF",
+    badgeBg: isDark ? "#50baff" : "#168ff5",
     badgeFg: "#ffffff",
     checkBg: isDark ? "#f4f4f5" : "#111111",
     checkFg: isDark ? "#111111" : "#ffffff",
@@ -537,7 +499,6 @@ function setStyles(el: WebElement, styles: Record<string, string>): void {
 const CHECK_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
 const PENCIL_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path></svg>`;
 const TRASH_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path><line x1="10" x2="10" y1="11" y2="17"></line><line x1="14" x2="14" y1="11" y2="17"></line></svg>`;
-const CLOSE_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg>`;
 
 interface PendingDraft {
   agentId: string;
@@ -629,8 +590,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   let hoverCardEl: WebElement | null = null;
   let hoverAnchorEl: WebElement | null = null;
   let hoverAgentId: string | null = null;
-  let hoverEditingId: string | null = null;
-  let hoverCloseTimer: number | null = null;
 
   let pendingDraft: PendingDraft | null = null;
   let editingBadgeId: string | null = null;
@@ -653,7 +612,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
 
   const styleTag = doc.createElement("style");
   styleTag.setAttribute(UI_ATTR, "true");
-  styleTag.textContent = OVERLAY_STYLES_CSS;
+  styleTag.textContent = OVERLAY_STYLES_CSS + cardStyles;
   root.appendChild(styleTag);
 
   const highlightsLayer = doc.createElement("div");
@@ -734,18 +693,11 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         animateAndRemove(el);
       }
     }
+    if (editingBadgeId) scheduleRenderOverlays();
     editingBadgeId = null;
   }
 
-  function cancelHoverCloseTimer(): void {
-    if (hoverCloseTimer !== null) {
-      win.clearTimeout(hoverCloseTimer);
-      hoverCloseTimer = null;
-    }
-  }
-
   function closeHoverCard(immediate = false): void {
-    cancelHoverCloseTimer();
     if (hoverCardEl) {
       const el = hoverCardEl;
       hoverCardEl = null;
@@ -757,18 +709,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     }
     hoverAnchorEl = null;
     hoverAgentId = null;
-    hoverEditingId = null;
-  }
-
-  function scheduleHoverClose(delayMs = 190): void {
-    if (hoverEditingId) return;
-    cancelHoverCloseTimer();
-    hoverCloseTimer = win.setTimeout(() => {
-      hoverCloseTimer = null;
-      if (!hoverEditingId) {
-        closeHoverCard();
-      }
-    }, delayMs);
   }
 
   function closeAllPopovers(): void {
@@ -857,10 +797,55 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     }
   }
 
-  /**
-   * Renders the Codex-style hover preview card anchored directly above the chatbox's
-   * "N annotations" chip (with inline edit & delete per annotation).
-   */
+  const positions = new WeakMap<Annotation, { scroller: WebElement; top: number }>();
+  function rememberPosition(item: Annotation, range: WebRange) {
+    const scroller = findScrollContainer(win, range.commonAncestorContainer);
+    if (scroller) positions.set(item, { scroller, top: scroller.scrollTop });
+  }
+
+  let jumpRequest = 0;
+  function jumpToAnnotation(item: Annotation) {
+    closeHoverCard(true);
+    closeBadgeCard(true);
+    const saved = positions.get(item);
+    const request = ++jumpRequest;
+    function locate(attempt: number) {
+      if (disposed || request !== jumpRequest || store.resolveFocusedAgentId() !== item.agentId ||
+          store.getAnnotationById(item.agentId, item.id) !== item) return;
+      let range = rangesByAnnotationId.get(item.id);
+      if (!range || !isRangeLive(range)) range = reanchorAnnotationRange(doc, item) ?? undefined;
+      if (range && isRangeLive(range)) {
+        rangesByAnnotationId.set(item.id, range);
+        const scroller = findScrollContainer(win, range.commonAncestorContainer);
+        const anchor = getRangeAnchorRect(range);
+        if (scroller) {
+          const box = scroller.getBoundingClientRect();
+          if (anchor.top < box.top + 135 || anchor.bottom > box.bottom - 40) {
+            scroller.scrollTop += anchor.top - box.top - box.height * 0.48;
+          }
+        }
+        const rects = getClippedRects(range);
+        if (rects.length) {
+          const end = rects[rects.length - 1];
+          const center = getRangeAnchorRect(range);
+          openBadgeEditorCard(item.agentId, item, store.getAnnotations(item.agentId).indexOf(item) + 1,
+            { ...center, top: end.top - 28, bottom: end.bottom });
+          return;
+        }
+      }
+      if (!attempt && saved?.scroller.isConnected) saved.scroller.scrollTop = saved.top;
+      if (attempt < 8) win.setTimeout(() => locate(attempt + 1), 50);
+      else openBadgeEditorCard(item.agentId, item, store.getAnnotations(item.agentId).indexOf(item) + 1, null);
+    }
+    locate(0);
+  }
+
+  const cards = createCardRow(jumpToAnnotation, item => store.removeAnnotation(item.agentId, item.id),
+    button => {
+      if (hoverCardEl) return closeHoverCard(true);
+      if (renderedAgentId) renderHoverCard(renderedAgentId, button as unknown as WebElement);
+    }, scheduleRenderOverlays);
+
   function renderHoverCard(
     agentId: string,
     anchorEl: WebElement,
@@ -880,7 +865,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     }
 
     const cardWidth = Math.min(392, Math.max(280, win.innerWidth - 24));
-    const left = clamp(chipRect.left, 12, Math.max(12, win.innerWidth - cardWidth - 12));
+    const left = clamp(chipRect.right - cardWidth, 12, Math.max(12, win.innerWidth - cardWidth - 12));
     const bottom = clamp(win.innerHeight - chipRect.top + 8, 12, win.innerHeight - 60);
 
     let card = hoverCardEl;
@@ -889,12 +874,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       card = doc.createElement("div");
       card.setAttribute(UI_ATTR, "true");
       card.setAttribute(HOVER_CARD_ATTR, "true");
-      card.addEventListener("mouseenter", () => {
-        cancelHoverCloseTimer();
-      });
-      card.addEventListener("mouseleave", () => {
-        scheduleHoverClose(190);
-      });
       card.addEventListener("mousedown", (ev) => {
         ev.stopPropagation();
       });
@@ -929,7 +908,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
 
     clearElement(card);
 
-    const focusTargets: WebElement[] = [];
+    (card.style as unknown as CSSStyleDeclaration).setProperty("--pa-hover", palette.surfaceHover);
 
     annotations.forEach((annotation, idx) => {
       if (idx > 0) {
@@ -945,6 +924,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
 
       const row = doc.createElement("div");
       row.setAttribute(UI_ATTR, "true");
+      row.className = "pa-list-row";
       setStyles(row, {
         display: "flex",
         alignItems: "flex-start",
@@ -1001,10 +981,10 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       body.appendChild(selLabel);
       body.appendChild(selText);
 
-      const isEditing = hoverEditingId === annotation.id;
+
       const trimmedComment = annotation.comment.trim();
 
-      if (isEditing || trimmedComment.length > 0) {
+      if (trimmedComment.length > 0) {
         const commentLabel = doc.createElement("div");
         commentLabel.setAttribute(UI_ATTR, "true");
         commentLabel.textContent = "User comment:";
@@ -1018,111 +998,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         body.appendChild(commentLabel);
       }
 
-      if (isEditing) {
-        const editor = doc.createElement("textarea");
-        editor.setAttribute(UI_ATTR, "true");
-        editor.value = annotation.comment;
-        editor.placeholder = "Add a comment or paste an image…";
-        editor.rows = 2;
-        setStyles(editor, {
-          width: "100%",
-          boxSizing: "border-box",
-          marginTop: "2px",
-          border: `1px solid ${palette.border}`,
-          borderRadius: "8px",
-          backgroundColor: palette.surfaceHover,
-          color: palette.foreground,
-          fontSize: "13px",
-          lineHeight: "1.45",
-          padding: "7px 10px",
-          resize: "none",
-          outline: "none",
-          fontFamily: "inherit",
-        });
-
-        const editBtns = doc.createElement("div");
-        editBtns.setAttribute(UI_ATTR, "true");
-        setStyles(editBtns, {
-          display: "flex",
-          justifyContent: "flex-end",
-          gap: "6px",
-          marginTop: "6px",
-        });
-
-        const saveEdit = () => pictures.save(images => {
-          if (!editor.isConnected) return;
-          const val = editor.value ?? "";
-          hoverEditingId = null;
-          store.updateAnnotation(agentId, annotation.id, val, images);
-        });
-
-        const cancelBtn = doc.createElement("button");
-        cancelBtn.setAttribute(UI_ATTR, "true");
-        cancelBtn.setAttribute("type", "button");
-        cancelBtn.textContent = "Cancel";
-        setStyles(cancelBtn, {
-          border: "none",
-          borderRadius: "7px",
-          backgroundColor: palette.surfaceHover,
-          color: palette.foreground,
-          fontSize: "12px",
-          fontWeight: "500",
-          padding: "5px 10px",
-          cursor: "pointer",
-          fontFamily: "inherit",
-        });
-        cancelBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          hoverEditingId = null;
-          if (hoverAnchorEl && hoverAgentId) {
-            renderHoverCard(hoverAgentId, hoverAnchorEl, { animate: false });
-          }
-        });
-
-        const saveBtn = doc.createElement("button");
-        saveBtn.setAttribute(UI_ATTR, "true");
-        saveBtn.setAttribute("type", "button");
-        saveBtn.textContent = "Save";
-        setStyles(saveBtn, {
-          border: "none",
-          borderRadius: "7px",
-          backgroundColor: palette.checkBg,
-          color: palette.checkFg,
-          fontSize: "12px",
-          fontWeight: "600",
-          padding: "5px 11px",
-          cursor: "pointer",
-          fontFamily: "inherit",
-        });
-        saveBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          saveEdit();
-        });
-
-        editor.addEventListener("keydown", (ev) => {
-          if (ev.key === "Escape") {
-            ev.preventDefault();
-            ev.stopPropagation();
-            hoverEditingId = null;
-            if (hoverAnchorEl && hoverAgentId) {
-              renderHoverCard(hoverAgentId, hoverAnchorEl, { animate: false });
-            }
-            return;
-          }
-          if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && ev.keyCode !== 229) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            saveEdit();
-          }
-        });
-
-        editBtns.appendChild(cancelBtn);
-        editBtns.appendChild(saveBtn);
-        body.appendChild(editor);
-        const pictures = imageStrip(body, editor, annotation.images);
-        body.appendChild(editBtns);
-        focusTargets.push(editor);
-      } else if (trimmedComment.length > 0) {
+      if (trimmedComment.length > 0) {
         const commentEl = doc.createElement("div");
         commentEl.setAttribute(UI_ATTR, "true");
         commentEl.textContent = trimmedComment;
@@ -1136,7 +1012,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         body.appendChild(commentEl);
       }
 
-      if (!isEditing && annotation.images?.length) imageStrip(body, null, annotation.images);
+      if (annotation.images?.length) imageStrip(body, null, annotation.images);
       const actions = doc.createElement("div");
       actions.setAttribute(UI_ATTR, "true");
       setStyles(actions, {
@@ -1191,18 +1067,12 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       };
 
       const editBtn = createRowIconBtn(PENCIL_SVG, "Edit comment", palette.foreground, () => {
-        hoverEditingId = isEditing ? null : annotation.id;
-        if (hoverAnchorEl && hoverAgentId) {
-          renderHoverCard(hoverAgentId, hoverAnchorEl, { animate: false });
-        }
+        jumpToAnnotation(annotation);
       });
 
       const deleteBtn = createRowIconBtn(TRASH_SVG, "Delete annotation", palette.danger, () => {
         rangesByAnnotationId.delete(annotation.id);
         animatedBadgeIds.delete(annotation.id);
-        if (hoverEditingId === annotation.id) {
-          hoverEditingId = null;
-        }
         store.removeAnnotation(agentId, annotation.id);
       });
 
@@ -1215,10 +1085,17 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       card!.appendChild(row);
     });
 
-    const targetInput = focusTargets[0];
-    if (targetInput) {
-      win.setTimeout(() => targetInput.focus(), 0);
-    }
+    const clear = doc.createElement("button");
+    clear.className = "pa-clear";
+    clear.setAttribute("type", "button");
+    clear.textContent = "Remove all";
+    setStyles(clear, { position: "sticky", bottom: "0", width: "100%", padding: "10px 16px",
+      textAlign: "right", backgroundColor: palette.surface, borderTop: "1px solid " + palette.border });
+    clear.addEventListener("click", () => {
+      closeHoverCard(true);
+      store.clearForAgent(agentId);
+    });
+    card.appendChild(clear);
   }
 
   let renderedAgentId: string | null = null;
@@ -1234,6 +1111,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
 
     const focusedAgentId = store.resolveFocusedAgentId();
     if (renderedAgentId !== focusedAgentId || !focusedAgentId) {
+      ++jumpRequest;
       renderedAgentId = focusedAgentId;
       closeSelectionPill(true);
       closeBadgeCard(true);
@@ -1242,7 +1120,12 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       animatedBadgeIds.clear();
     }
     if (pendingDraft && pendingDraft.agentId !== focusedAgentId) closeCommentBar(true);
-    if (!focusedAgentId) return;
+    if (!focusedAgentId) {
+      cards.dispose();
+      return;
+    }
+    cards.update(store.getAnnotations(focusedAgentId), palette);
+    if (editingBadgeId && !store.getAnnotationById(focusedAgentId, editingBadgeId)) closeBadgeCard(true);
 
     // 1. Render temporary highlight for active comment draft.
     if (pendingDraft && isRangeLive(pendingDraft.range)) {
@@ -1261,13 +1144,11 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       }
     }
 
-    // 2. Keep hover preview card updated or dismissed when annotations change.
+    // Dismiss the overflow list when its trigger disappears.
     if (hoverCardEl && hoverAgentId && hoverAnchorEl) {
       const currentList = store.getAnnotations(hoverAgentId);
       if (currentList.length === 0 || hoverAnchorEl.isConnected === false) {
         closeHoverCard(true);
-      } else if (!hoverEditingId) {
-        renderHoverCard(hoverAgentId, hoverAnchorEl, { animate: false });
       }
     }
 
@@ -1297,7 +1178,14 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       const rects = getClippedRects(range);
       if (rects.length === 0) return;
 
-      paintRects(rects, palette.highlightFill);
+      if (!positions.has(annotation)) rememberPosition(annotation, range);
+      if (editingBadgeId === annotation.id && badgeCardEl) {
+        paintRects(rects, palette.highlightFill);
+        const box = badgeCardEl.getBoundingClientRect();
+        const end = rects[rects.length - 1];
+        positionFloatingAboveRect(badgeCardEl, { ...rects[0], top: end.top - 28, bottom: end.bottom },
+          box.width, box.height, { gap: 6 });
+      }
 
       const anchor = rects[rects.length - 1];
       const badge = doc.createElement("button");
@@ -1311,23 +1199,33 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         "aria-label",
         `Annotation ${idx + 1}${annotation.comment ? `: ${annotation.comment}` : ""}`,
       );
-      badge.title = annotation.comment
-        ? `#${idx + 1}: ${annotation.comment}`
-        : `#${idx + 1}: ${annotation.selectedText.slice(0, 60)}`;
       badge.textContent = String(idx + 1);
 
-      const badgeLeft = clamp(anchor.right - 8, 4, win.innerWidth - 28);
-      const badgeTop = clamp(anchor.top - 18, 4, win.innerHeight - 28);
+      const badgeLeft = clamp(anchor.right - 14, 4, win.innerWidth - 32);
+      const badgeTop = clamp(anchor.top - 28, 4, win.innerHeight - 32);
 
+      const preview = doc.createElement("span");
+      preview.className = "pa-preview";
+      preview.textContent = annotation.comment || annotation.selectedText;
+      setStyles(preview, { position: "absolute", bottom: "calc(100% + 10px)",
+        left: clamp(anchor.right, 158, Math.max(158, win.innerWidth - 158)) - badgeLeft + "px",
+        transform: "translateX(-50%)", maxWidth: "min(294px, 90vw)", width: "max-content",
+        padding: "5px 9px", borderRadius: "8px", border: "1px solid " + palette.border,
+        color: palette.foreground, backgroundColor: palette.surface, boxShadow: palette.shadow,
+        whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", fontSize: "13px",
+        lineHeight: "19px", fontWeight: "400", pointerEvents: "none" });
+      badge.appendChild(preview);
+      badge.className += " pa-bubble";
       setStyles(badge, {
         position: "fixed",
         left: `${Math.round(badgeLeft)}px`,
         top: `${Math.round(badgeTop)}px`,
-        minWidth: "22px",
-        height: "22px",
+        minWidth: "28px",
+        height: "28px",
+        boxSizing: "border-box",
         padding: "0 6px",
-        borderRadius: "11px 11px 11px 3px",
-        border: "none",
+        borderRadius: "16px 16px 16px 4px",
+        border: "1px solid white",
         backgroundColor: palette.badgeBg,
         color: palette.badgeFg,
         fontSize: "12px",
@@ -1336,7 +1234,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         textAlign: "center",
         cursor: "pointer",
         pointerEvents: "auto",
-        boxShadow: "0 2px 8px rgba(10, 132, 255, 0.35)",
+        boxShadow: "none",
         display: "inline-flex",
         alignItems: "center",
         justifyContent: "center",
@@ -1349,7 +1247,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       badge.addEventListener("click", (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
-        openBadgeEditorCard(focusedAgentId, annotation, idx + 1, badge.getBoundingClientRect());
+        jumpToAnnotation(annotation);
       });
 
       badgesLayer.appendChild(badge);
@@ -1365,7 +1263,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     agentId: string,
     annotation: Annotation,
     indexNumber: number,
-    badgeRect: WebRect,
+    badgeRect: WebRect | null,
   ): void {
     closeSelectionPill(true);
     closeCommentBar(true);
@@ -1383,11 +1281,12 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     card.className = "pa-anim-card-in";
     setStyles(card, {
       position: "fixed",
-      width: "320px",
+      width: "296px",
+      boxSizing: "border-box",
       maxWidth: "calc(100vw - 24px)",
       backgroundColor: palette.surface,
       border: `1px solid ${palette.border}`,
-      borderRadius: "14px",
+      borderRadius: "22px",
       boxShadow: palette.shadow,
       padding: "12px 14px",
       pointerEvents: "auto",
@@ -1395,32 +1294,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       display: "flex",
       flexDirection: "column",
       gap: "8px",
-    });
-
-    const header = doc.createElement("div");
-    header.setAttribute(UI_ATTR, "true");
-    setStyles(header, {
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "space-between",
-      gap: "8px",
-    });
-
-    const title = doc.createElement("span");
-    title.setAttribute(UI_ATTR, "true");
-    title.textContent = `${indexNumber}. Selected text:`;
-    setStyles(title, {
-      fontSize: "12px",
-      fontWeight: "600",
-      color: palette.foregroundMuted,
-    });
-
-    const actions = doc.createElement("div");
-    actions.setAttribute(UI_ATTR, "true");
-    setStyles(actions, {
-      display: "flex",
-      alignItems: "center",
-      gap: "4px",
     });
 
     const deleteBtn = doc.createElement("button");
@@ -1447,68 +1320,25 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       closeBadgeCard();
     });
 
-    const closeBtn = doc.createElement("button");
-    closeBtn.setAttribute(UI_ATTR, "true");
-    closeBtn.setAttribute("type", "button");
-    closeBtn.className = "pa-icon-btn";
-    closeBtn.title = "Close";
-    closeBtn.innerHTML = CLOSE_SVG;
-    setStyles(closeBtn, {
-      border: "none",
-      background: "transparent",
-      color: palette.foregroundMuted,
-      cursor: "pointer",
-      padding: "4px",
-      borderRadius: "6px",
-      display: "inline-flex",
-      alignItems: "center",
-    });
-    closeBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      closeBadgeCard();
-    });
-
-    actions.appendChild(deleteBtn);
-    actions.appendChild(closeBtn);
-    header.appendChild(title);
-    header.appendChild(actions);
-
-    const quote = doc.createElement("div");
-    quote.setAttribute(UI_ATTR, "true");
-    quote.textContent =
-      annotation.selectedText.length > 180
-        ? `${annotation.selectedText.slice(0, 180)}…`
-        : annotation.selectedText;
-    setStyles(quote, {
-      fontSize: "13px",
-      lineHeight: "1.45",
-      color: palette.foreground,
-      borderLeft: `2px solid ${palette.badgeBg}`,
-      paddingLeft: "8px",
-      whiteSpace: "pre-wrap",
-      wordBreak: "break-word",
-    });
-
-    const commentLabel = doc.createElement("div");
-    commentLabel.setAttribute(UI_ATTR, "true");
-    commentLabel.textContent = "User comment:";
-    setStyles(commentLabel, {
-      fontSize: "12px",
-      fontWeight: "600",
-      color: palette.foregroundMuted,
-    });
+    const cancelBtn = doc.createElement("button");
+    cancelBtn.setAttribute("type", "button");
+    cancelBtn.textContent = "Cancel";
+    setStyles(cancelBtn, { borderRadius: "16px", border: "1px solid " + palette.border,
+      background: "transparent", color: palette.foreground, padding: "5px 10px", cursor: "pointer" });
+    cancelBtn.addEventListener("click", () => closeBadgeCard());
+    deleteBtn.style.marginRight = "auto";
+    deleteBtn.style.color = palette.foregroundMuted;
 
     const textarea = doc.createElement("textarea");
     textarea.setAttribute(UI_ATTR, "true");
     textarea.value = annotation.comment;
     textarea.placeholder = "Add a comment or paste an image…";
-    textarea.rows = 2;
+    textarea.rows = Math.min(5, Math.max(1, Math.ceil(annotation.comment.length / 25)));
     setStyles(textarea, {
       width: "100%",
       boxSizing: "border-box",
-      border: `1px solid ${palette.border}`,
-      borderRadius: "8px",
-      backgroundColor: palette.surfaceHover,
+      border: "none",
+      backgroundColor: "transparent",
       color: palette.foreground,
       fontSize: "13px",
       lineHeight: "1.4",
@@ -1563,18 +1393,31 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       }
     });
 
+    saveBtn.style.borderRadius = "16px";
+    footer.appendChild(deleteBtn);
+    footer.appendChild(cancelBtn);
     footer.appendChild(saveBtn);
-    card.appendChild(header);
-    card.appendChild(quote);
-    card.appendChild(commentLabel);
+    if (!badgeRect) {
+      const quote = doc.createElement("div");
+      quote.textContent = `#${indexNumber} · Original text unavailable: “${annotation.selectedText.slice(0, 96)}”`;
+      setStyles(quote, { color: palette.foregroundMuted, fontSize: "12px", overflowWrap: "anywhere" });
+      card.appendChild(quote);
+    }
     card.appendChild(textarea);
-    const reposition = () => positionFloatingAboveRect(card, badgeRect, 320,
-      card.getBoundingClientRect().height || 210, { gap: 10, align: "left" });
+    const reposition = () => {
+      const box = card.getBoundingClientRect();
+      if (badgeRect) positionFloatingAboveRect(card, badgeRect, box.width, box.height, { gap: 6 });
+      else {
+        card.style.top = Math.max(10, (win.innerHeight - box.height) / 2) + "px";
+        card.style.left = Math.max(10, (win.innerWidth - box.width) / 2) + "px";
+      }
+    };
     const pictures = imageStrip(card, textarea, annotation.images, reposition);
     card.appendChild(footer);
     floatingLayer.appendChild(card);
     reposition();
     badgeCardEl = card;
+    scheduleRenderOverlays();
     win.setTimeout(() => textarea.focus(), 0);
   }
 
@@ -1661,6 +1504,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         contextBefore: current.contextBefore,
         contextAfter: current.contextAfter,
       });
+      rememberPosition(created, current.range);
       rangesByAnnotationId.set(created.id, current.range);
       closeCommentBar();
       const sel = win.getSelection();
@@ -1808,6 +1652,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         contextBefore: draft.contextBefore,
         contextAfter: draft.contextAfter,
       });
+      rememberPosition(created, draft.range);
       rangesByAnnotationId.set(created.id, draft.range);
       closeSelectionPill();
       win.getSelection()?.removeAllRanges();
@@ -1876,43 +1721,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     }, delayMs);
   }
 
-  const onMouseOver = (ev: WebEvent) => {
-    if (disposed || commentBarEl || badgeCardEl) return;
-
-    const targetEl = nodeToElement(ev.target);
-    if (targetEl?.closest(`[${HOVER_CARD_ATTR}="true"]`)) {
-      cancelHoverCloseTimer();
-      return;
-    }
-
-    const focusedAgentId = store.resolveFocusedAgentId();
-    if (!focusedAgentId) {
-      if (hoverCardEl && !hoverEditingId) scheduleHoverClose(160);
-      return;
-    }
-
-    const annotations = store.getAnnotations(focusedAgentId);
-    if (annotations.length === 0) {
-      if (hoverCardEl) closeHoverCard(true);
-      return;
-    }
-
-    const label = formatAnnotationCountLabel(annotations.length);
-    const chip = findHoveredAnnotationChip(win, ev.target, label);
-    if (chip) {
-      cancelHoverCloseTimer();
-      if (hoverCardEl && hoverAnchorEl === chip && hoverAgentId === focusedAgentId) {
-        return;
-      }
-      renderHoverCard(focusedAgentId, chip, { animate: !hoverCardEl });
-      return;
-    }
-
-    if (hoverCardEl && !hoverEditingId) {
-      scheduleHoverClose(190);
-    }
-  };
-
   const onMouseUp = (ev: WebEvent) => {
     if (nodeToElement(ev.target)?.closest(`[${UI_ATTR}="true"]`)) return;
     scheduleSelectionCheck(30);
@@ -1926,6 +1734,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
 
   const onKeyDown = (ev: WebEvent) => {
     if (ev.key === "Escape") {
+      ++jumpRequest;
       if (commentBarEl || badgeCardEl || selectionPillEl || hoverCardEl) {
         closeAllPopovers();
       }
@@ -1947,6 +1756,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   };
 
   const onMouseDown = (ev: WebEvent) => {
+    ++jumpRequest;
     const insideOverlay = Boolean(nodeToElement(ev.target)?.closest(`[${UI_ATTR}="true"]`));
     if (insideOverlay) return;
     if (commentBarEl) closeCommentBar();
@@ -1963,7 +1773,8 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     }
   };
 
-  const onScrollOrResize = () => {
+  const onScrollOrResize = (ev: WebEvent) => {
+    if (nodeToElement(ev.target)?.closest(`[${UI_ATTR}="true"]`)) return;
     if (selectionPillEl) {
       closeSelectionPill(true);
     }
@@ -1971,7 +1782,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   };
 
   doc.addEventListener("focusin", scheduleRenderOverlays, true);
-  doc.addEventListener("mouseover", onMouseOver, true);
   doc.addEventListener("mouseup", onMouseUp, true);
   doc.addEventListener("mousedown", onMouseDown, true);
   doc.addEventListener("keyup", onKeyUp, true);
@@ -2002,7 +1812,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      cancelHoverCloseTimer();
       if (selectionTimer !== null) {
         win.clearTimeout(selectionTimer);
         selectionTimer = null;
@@ -2012,7 +1821,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         rafId = null;
       }
       doc.removeEventListener("focusin", scheduleRenderOverlays, true);
-      doc.removeEventListener("mouseover", onMouseOver, true);
       doc.removeEventListener("mouseup", onMouseUp, true);
       doc.removeEventListener("mousedown", onMouseDown, true);
       doc.removeEventListener("keyup", onKeyUp, true);
@@ -2024,6 +1832,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       unsubTheme();
       rangesByAnnotationId.clear();
       animatedBadgeIds.clear();
+      cards.dispose();
       root.remove();
     },
   };

@@ -51,7 +51,7 @@ export default function contribute(client: PluginClientContext) {
   const pillPresentation = (agentId: string) => {
     const count = store.getAnnotations(agentId).length;
     const label = count > 0 ? formatAnnotationCountLabel(count) : "Annotate";
-    const visible = isWeb ? count > 0 : true;
+    const visible = !isWeb;
     return {
       title: count > 0 ? `${label} (click to review or edit)` : "Annotate conversation",
       label,
