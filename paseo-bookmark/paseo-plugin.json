@@ -1,0 +1,9 @@
+{
+  "id": "paseo-bookmark",
+  "name": "Bookmark",
+  "description": "Highlight and bookmark key passages in agent conversations, preview them on a right-side bookmark rail, and click to jump back to the exact location.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.22.4"
+  }
+}
