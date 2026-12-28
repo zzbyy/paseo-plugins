@@ -730,13 +730,15 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
       const rails = body.querySelectorAll('[data-paseo-bookmark-rail="true"]');
       expect(rails).toHaveLength(1);
       const rail = rails[0];
-      expect(rail.style.left).toBe(`${1040 - 34 - 12}px`);
+      expect(rail.style.left).toBe(`${1040 - 24 - 14}px`);
+      expect(rail.style.backgroundColor).toBe("transparent");
+      expect(rail.style.boxShadow).toBe("none");
       const ticks = rail.querySelectorAll("[data-paseo-bookmark-tick]");
       expect(ticks).toHaveLength(3);
 
       // 2. Hovering first tick opens hover popover to the left with #1 + passage text.
-      ticks[0].rect = { left: 994, top: 340, right: 1020, bottom: 354, width: 26, height: 14 };
-      rail.rect = { left: 994, top: 320, right: 1028, bottom: 400, width: 34, height: 80 };
+      ticks[0].rect = { left: 1002, top: 340, right: 1026, bottom: 350, width: 24, height: 10 };
+      rail.rect = { left: 1002, top: 320, right: 1026, bottom: 360, width: 24, height: 40 };
       ticks[0].dispatch("mouseenter");
       const popovers = body.querySelectorAll('[data-paseo-bookmark-popover="true"]');
       expect(popovers).toHaveLength(1);

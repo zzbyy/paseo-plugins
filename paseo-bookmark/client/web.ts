@@ -184,7 +184,8 @@ const NODE_FILTER_SHOW_TEXT = 4;
 const CONTEXT_WINDOW_CHARS = 32;
 const PILL_ESTIMATED_WIDTH = 116;
 const PILL_ESTIMATED_HEIGHT = 36;
-const RAIL_WIDTH = 34;
+const RAIL_WIDTH = 24;
+const RAIL_EDGE_INSET = 14;
 
 const OVERLAY_STYLES_CSS = `
 @keyframes pb-pill-in {
@@ -261,14 +262,12 @@ const OVERLAY_STYLES_CSS = `
   animation: pb-highlight-pulse 1100ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 .pb-tick-bar {
-  transition: width 150ms cubic-bezier(0.16, 1, 0.3, 1),
-              height 150ms cubic-bezier(0.16, 1, 0.3, 1),
-              opacity 150ms ease,
-              background-color 150ms ease,
-              box-shadow 150ms ease;
+  transition: width 140ms cubic-bezier(0.16, 1, 0.3, 1),
+              opacity 140ms ease,
+              background-color 140ms ease;
 }
-.pb-rail {
-  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+.pb-rail::-webkit-scrollbar {
+  display: none;
 }
 .pb-icon-btn {
   transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
@@ -1258,12 +1257,6 @@ export function startWebBookmarkOverlay(
     if (!railEl) return;
     const palette = getPalette(store);
 
-    setStyles(railEl, {
-      backgroundColor: isRailHovered ? palette.railHoverBg : "transparent",
-      borderColor: isRailHovered ? palette.border : "transparent",
-      boxShadow: isRailHovered ? palette.shadow : "none",
-    });
-
     if (typeof railEl.querySelectorAll !== "function") return;
     for (const btn of railEl.querySelectorAll(`[${TICK_ATTR}]`)) {
       const id = btn.getAttribute(TICK_ATTR);
@@ -1276,19 +1269,17 @@ export function startWebBookmarkOverlay(
       if (!bar) continue;
       if (isActive || isPulsing) {
         setStyles(bar, {
-          width: "22px",
-          height: "4px",
+          width: "16px",
+          height: "2px",
           opacity: "1",
-          backgroundColor: palette.amberStrong,
-          boxShadow: "0 0 8px rgba(245, 158, 11, 0.48)",
+          backgroundColor: palette.amber,
         });
       } else {
         setStyles(bar, {
-          width: isRailHovered ? "16px" : "14px",
-          height: "3.5px",
-          opacity: isRailHovered ? "0.78" : "0.56",
+          width: isRailHovered ? "10px" : "8px",
+          height: "2px",
+          opacity: isRailHovered ? "0.62" : palette.isDark ? "0.42" : "0.38",
           backgroundColor: palette.amber,
-          boxShadow: "none",
         });
       }
     }
@@ -1592,11 +1583,11 @@ export function startWebBookmarkOverlay(
 
     const railLeft = hasValidScroller
       ? clamp(
-          Math.round(scrollerRect!.right - RAIL_WIDTH - 12),
+          Math.round(scrollerRect!.right - RAIL_WIDTH - RAIL_EDGE_INSET),
           12,
           Math.max(12, win.innerWidth - RAIL_WIDTH - 10),
         )
-      : Math.max(12, win.innerWidth - RAIL_WIDTH - 12);
+      : Math.max(12, win.innerWidth - RAIL_WIDTH - RAIL_EDGE_INSET);
 
     const railCenterY = hasValidScroller
       ? clamp(
@@ -1626,15 +1617,15 @@ export function startWebBookmarkOverlay(
       maxHeight: `${maxRailHeight}px`,
       overflowY: "auto",
       overflowX: "hidden",
+      scrollbarWidth: "none",
       display: "flex",
       flexDirection: "column",
       alignItems: "flex-end",
-      gap: "2px",
-      padding: "7px 4px",
-      borderRadius: "9999px",
-      border: `1px solid ${isRailHovered ? palette.border : "transparent"}`,
-      backgroundColor: isRailHovered ? palette.railHoverBg : "transparent",
-      boxShadow: isRailHovered ? palette.shadow : "none",
+      gap: "0px",
+      padding: "4px 0",
+      border: "none",
+      backgroundColor: "transparent",
+      boxShadow: "none",
       pointerEvents: "auto",
       boxSizing: "border-box",
       userSelect: "none",
@@ -1666,9 +1657,9 @@ export function startWebBookmarkOverlay(
         `Bookmark #${index + 1}: ${truncateBookmarkText(bookmark.selectedText, 64)}`,
       );
       setStyles(btn, {
-        width: "26px",
-        height: "14px",
-        padding: "0 2px",
+        width: `${RAIL_WIDTH}px`,
+        height: "10px",
+        padding: "0",
         margin: "0",
         border: "none",
         background: "transparent",
@@ -1697,12 +1688,11 @@ export function startWebBookmarkOverlay(
 
       setStyles(bar, {
         display: "block",
-        width: isActive ? "22px" : isRailHovered ? "16px" : "14px",
-        height: isActive ? "4px" : "3.5px",
-        borderRadius: "9999px",
-        backgroundColor: isActive ? palette.amberStrong : palette.amber,
-        opacity: isActive ? "1" : isRailHovered ? "0.78" : "0.56",
-        boxShadow: isActive ? "0 0 8px rgba(245, 158, 11, 0.48)" : "none",
+        width: isActive ? "16px" : isRailHovered ? "10px" : "8px",
+        height: "2px",
+        borderRadius: "1px",
+        backgroundColor: palette.amber,
+        opacity: isActive ? "1" : isRailHovered ? "0.62" : palette.isDark ? "0.42" : "0.38",
         pointerEvents: "none",
       });
 
