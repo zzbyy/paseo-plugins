@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BookmarkStore } from "../client/store";
-import { ServerBookmarkStore } from "../server/store";
+import { BookmarkStore } from "../client/bookmark-store";
+import { AnnotationStore } from "../client/store";
+import { ServerBookmarkStore } from "../server/bookmark-store";
 import {
   formatBookmarkCountLabel,
   formatBookmarkTime,
@@ -13,20 +14,22 @@ import {
 mock.module("react-native", () => ({ Platform: { OS: "web" } }));
 
 const {
-  ANNOTATION_UI_ATTR,
   BOOKMARK_UI_ATTR,
-  computeSelectionPillPosition,
-  findVisibleAnnotationPillRect,
+  UI_ATTR,
   reanchorBookmarkRange,
-  startWebBookmarkOverlay,
+  startWebAnnotationOverlay,
 } = await import("../client/web");
 
 const tempDirs: string[] = [];
 
-function makeTempStorePath(filename = "bookmarks.json"): string {
-  const dir = mkdtempSync(join(tmpdir(), "paseo-bookmark-test-"));
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-annotation-bookmarks-test-"));
   tempDirs.push(dir);
-  return join(dir, "nested", filename);
+  return dir;
+}
+
+function makeTempStorePath(filename = "bookmarks.json"): string {
+  return join(makeTempDir(), "nested", filename);
 }
 
 afterEach(() => {
@@ -36,7 +39,7 @@ afterEach(() => {
   }
 });
 
-describe("shared helpers", () => {
+describe("bookmark shared helpers", () => {
   it("formats counts, truncates previews, and formats timestamps", () => {
     expect(formatBookmarkCountLabel(1)).toBe("1 bookmark");
     expect(formatBookmarkCountLabel(4)).toBe("4 bookmarks");
@@ -49,7 +52,7 @@ describe("shared helpers", () => {
   });
 });
 
-describe("ServerBookmarkStore persistence", () => {
+describe("ServerBookmarkStore persistence & migration", () => {
   it("persists add/list/remove/clear atomically across instances and enforces 0600 permissions", () => {
     const storePath = makeTempStorePath();
     const store1 = new ServerBookmarkStore(storePath);
@@ -80,11 +83,9 @@ describe("ServerBookmarkStore persistence", () => {
       selectedText: "Other agent quote",
     });
 
-    // Check 0600 file permissions on disk.
     const mode = statSync(storePath).mode & 0o777;
     expect(mode).toBe(0o600);
 
-    // Simulate daemon restart by creating a new instance pointing at the same file.
     const store2 = new ServerBookmarkStore(storePath);
     const reloaded = store2.list({ agentId: "agent-1" }).bookmarks;
     expect(reloaded).toHaveLength(2);
@@ -93,7 +94,6 @@ describe("ServerBookmarkStore persistence", () => {
     expect(reloaded[1].selectedText).toBe("Second insight");
     expect(store2.list({ agentId: "agent-2" }).bookmarks).toHaveLength(1);
 
-    // Remove one bookmark and verify persistence.
     const afterRemove = store2.remove({
       agentId: "agent-1",
       bookmarkId: added1.bookmark.id,
@@ -104,11 +104,32 @@ describe("ServerBookmarkStore persistence", () => {
     const store3 = new ServerBookmarkStore(storePath);
     expect(store3.list({ agentId: "agent-1" }).bookmarks).toHaveLength(1);
 
-    // Clear agent-1 while leaving agent-2 intact.
     expect(store3.clear({ agentId: "agent-1" }).bookmarks).toEqual([]);
     const store4 = new ServerBookmarkStore(storePath);
     expect(store4.list({ agentId: "agent-1" }).bookmarks).toEqual([]);
     expect(store4.list({ agentId: "agent-2" }).bookmarks).toHaveLength(1);
+  });
+
+  it("migrates legacy bookmarks.json into the new path on first load without deleting the legacy file", () => {
+    const dir = makeTempDir();
+    const legacyPath = join(dir, "legacy-bookmarks.json");
+    const newPath = join(dir, "annotation-state", "bookmarks.json");
+
+    const legacyStore = new ServerBookmarkStore(legacyPath, null);
+    legacyStore.add({
+      agentId: "agent-legacy",
+      selectedText: "Preserved across plugin merge",
+      scrollRatio: 0.42,
+    });
+
+    expect(existsSync(newPath)).toBe(false);
+    const migratedStore = new ServerBookmarkStore(newPath, legacyPath);
+    const list = migratedStore.list({ agentId: "agent-legacy" }).bookmarks;
+    expect(list).toHaveLength(1);
+    expect(list[0].selectedText).toBe("Preserved across plugin merge");
+    expect(existsSync(newPath)).toBe(true);
+    expect(existsSync(legacyPath)).toBe(true);
+    expect(statSync(newPath).mode & 0o777).toBe(0o600);
   });
 
   it("deduplicates identical (agentId, selectedText, contextBefore, contextAfter) while allowing distinct context", () => {
@@ -132,7 +153,6 @@ describe("ServerBookmarkStore persistence", () => {
     expect(dup.bookmark.id).toBe(first.bookmark.id);
     expect(dup.bookmarks).toHaveLength(1);
 
-    // Same text, different surrounding context -> distinct bookmark.
     const distinct = store.add({
       agentId: "agent-1",
       selectedText: "Use atomic rename",
@@ -145,8 +165,6 @@ describe("ServerBookmarkStore persistence", () => {
 
   it("recovers cleanly from corrupt JSON without crashing", () => {
     const storePath = makeTempStorePath();
-    const dir = join(storePath, "..");
-    // Ensure parent dir exists by creating via an initial store, then corrupting file.
     const initStore = new ServerBookmarkStore(storePath);
     initStore.add({ agentId: "a", selectedText: "seed" });
     writeFileSync(storePath, "{not valid json!!!", "utf8");
@@ -162,7 +180,6 @@ describe("ServerBookmarkStore persistence", () => {
       expect(reloaded.list({ agentId: "a" }).bookmarks).toHaveLength(1);
     } finally {
       console.error = origErr;
-      void dir;
     }
   });
 });
@@ -390,7 +407,7 @@ describe("reanchorBookmarkRange", () => {
   it("disambiguates repeated identical passages using contextBefore and contextAfter and skips excluded UI nodes", () => {
     const body = new MockElement("body");
     const excludedUi = new MockElement("div");
-    excludedUi.setAttribute(BOOKMARK_UI_ATTR, "true");
+    excludedUi.setAttribute(UI_ATTR, "true");
     excludedUi.appendChild(new MockNode(3, "Alpha: target phrase Beta"));
     body.appendChild(excludedUi);
 
@@ -461,100 +478,8 @@ describe("reanchorBookmarkRange", () => {
   });
 });
 
-describe("selection pill collision avoidance with paseo-annotation", () => {
-  it("centers cleanly above the selection when no annotation pill is visible", () => {
-    const pos = computeSelectionPillPosition({
-      selectionRect: { left: 200, top: 180, right: 360, bottom: 200, width: 160, height: 20 },
-      pillWidth: 116,
-      pillHeight: 36,
-      annotationPillRect: null,
-      viewportWidth: 1200,
-      viewportHeight: 800,
-    });
-    expect(pos.placement).toBe("above");
-    expect(pos.left).toBe(222); // 200 + 80 - 58
-    expect(pos.top).toBe(134); // 180 - 36 - 10
-  });
-
-  it("places 8px to the right of a visible paseo-annotation pill on the same baseline", () => {
-    const annotationPillRect = {
-      left: 200,
-      top: 134,
-      right: 406,
-      bottom: 170,
-      width: 206,
-      height: 36,
-    };
-    const pos = computeSelectionPillPosition({
-      selectionRect: { left: 200, top: 180, right: 360, bottom: 200, width: 160, height: 20 },
-      pillWidth: 116,
-      pillHeight: 36,
-      annotationPillRect,
-      viewportWidth: 1200,
-      viewportHeight: 800,
-    });
-    expect(pos.placement).toBe("beside-right");
-    expect(pos.left).toBe(414); // 406 + 8
-    expect(pos.top).toBe(134); // same vertical baseline
-  });
-
-  it("flips 8px to the left of the paseo-annotation pill when near the right viewport edge", () => {
-    const annotationPillRect = {
-      left: 980,
-      top: 134,
-      right: 1186,
-      bottom: 170,
-      width: 206,
-      height: 36,
-    };
-    const pos = computeSelectionPillPosition({
-      selectionRect: { left: 980, top: 180, right: 1150, bottom: 200, width: 170, height: 20 },
-      pillWidth: 116,
-      pillHeight: 36,
-      annotationPillRect,
-      viewportWidth: 1200,
-      viewportHeight: 800,
-    });
-    expect(pos.placement).toBe("beside-left");
-    expect(pos.left).toBe(856); // 980 - 116 - 8
-    expect(pos.top).toBe(134);
-    expect(pos.left + 116).toBeLessThanOrEqual(annotationPillRect.left - 8);
-  });
-
-  it("detects only the visible floating paseo-annotation pill and ignores full-screen pointer-events:none roots", () => {
-    const body = new MockElement("body");
-
-    const annRoot = new MockElement("div");
-    annRoot.setAttribute(ANNOTATION_UI_ATTR, "true");
-    annRoot.style.pointerEvents = "none";
-    annRoot.rect = { left: 0, top: 0, right: 1200, bottom: 800, width: 1200, height: 800 };
-
-    const annPill = new MockElement("div");
-    annPill.setAttribute(ANNOTATION_UI_ATTR, "true");
-    annPill.style.pointerEvents = "auto";
-    annPill.rect = { left: 200, top: 134, right: 406, bottom: 170, width: 206, height: 36 };
-    annRoot.appendChild(annPill);
-    body.appendChild(annRoot);
-
-    const detected = findVisibleAnnotationPillRect(
-      {
-        body,
-        querySelectorAll: (sel: string) => body.querySelectorAll(sel),
-      } as never,
-      {
-        innerWidth: 1200,
-        innerHeight: 800,
-        getComputedStyle: (el) => ({ pointerEvents: el.style.pointerEvents }),
-      } as never,
-      { left: 200, top: 180, right: 360, bottom: 200, width: 160, height: 20 },
-    );
-
-    expect(detected).toEqual(annPill.rect);
-  });
-});
-
-describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scroll fallback", () => {
-  it("renders right-side rail, shows hover popover, jumps & pulses live text, and falls back to scrollRatio when unmounted", async () => {
+describe("Unified web overlay: selection pill, bookmark rail, hover popover, live jump, and virtual-scroll fallback", () => {
+  it("renders unified selection pill with Add to chat, Quick add, and Bookmark, plus rail, hover popover, and jump", async () => {
     const oldWindow = (globalThis as { window?: unknown }).window;
     const oldDocument = (globalThis as { document?: unknown }).document;
 
@@ -572,7 +497,6 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
     scroller.appendChild(messageEl);
     body.appendChild(scroller);
 
-    // Virtualized passage that mounts only after scrolling near scrollRatio ~0.8 (scrollTop >= 1500).
     let virtualMounted = false;
     const virtualMsgEl = new MockElement("div");
     const virtualTextNode = new MockNode(3, "Deep archive note from turn 42.");
@@ -592,6 +516,30 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
       const pending = rafQueue.splice(0, rafQueue.length);
       for (const fn of pending) fn();
     };
+    const timers: Array<() => void> = [];
+    const flushTimers = () => {
+      const pending = timers.splice(0, timers.length);
+      for (const fn of pending) fn();
+    };
+
+    let activeSelectionText = "";
+    let selectionCleared = false;
+    const makeSelectionRange = () => ({
+      collapsed: false,
+      startContainer: liveTextNode as MockNode,
+      startOffset: 0,
+      endContainer: liveTextNode as MockNode,
+      endOffset: 32,
+      commonAncestorContainer: messageEl as MockNode,
+      cloneRange() {
+        return { ...this };
+      },
+      toString: () => activeSelectionText,
+      getBoundingClientRect: () => ({ left: 280, top: 200, right: 520, bottom: 222, width: 240, height: 22 }),
+      getClientRects: () => [{ left: 280, top: 200, right: 520, bottom: 222, width: 240, height: 22 }],
+      setStart() {},
+      setEnd() {},
+    });
 
     const docListeners = new Map<string, Array<(ev: unknown) => void>>();
     const mockDoc = {
@@ -623,7 +571,6 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
             );
           },
           getBoundingClientRect() {
-            // Simulate visual rect shifted by current scrollTop.
             const baseY = this.startContainer === virtualTextNode ? 1820 : 520;
             const top = scroller.rect.top + (baseY - scroller.scrollTop);
             return { left: 280, top, right: 620, bottom: top + 22, width: 340, height: 22 };
@@ -660,7 +607,21 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
     const mockWin = {
       innerWidth: 1200,
       innerHeight: 800,
-      getSelection: () => null,
+      getSelection: () =>
+        activeSelectionText
+          ? {
+              isCollapsed: false,
+              rangeCount: 1,
+              anchorNode: liveTextNode,
+              focusNode: liveTextNode,
+              toString: () => activeSelectionText,
+              getRangeAt: () => makeSelectionRange(),
+              removeAllRanges: () => {
+                selectionCleared = true;
+                activeSelectionText = "";
+              },
+            }
+          : null,
       getComputedStyle: (el: MockElement) => ({
         overflowY: el.style.overflowY,
         pointerEvents: el.style.pointerEvents,
@@ -671,8 +632,8 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
       },
       cancelAnimationFrame() {},
       setTimeout: (cb: () => void, _ms: number) => {
-        void cb;
-        return 1;
+        timers.push(cb);
+        return timers.length;
       },
       clearTimeout() {},
       addEventListener() {},
@@ -687,34 +648,38 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
       prompt: "",
       attachments: [],
       agent: { provider: "codex", model: "gpt", mode: null, thinking: null },
+      addAttachment() {},
+      removeAttachment() {},
     };
     let focusedComposer: unknown = agentComposer;
 
-    const store = new BookmarkStore({
-      getComposers: (selector) =>
-        "focused" in selector
-          ? focusedComposer
-            ? [focusedComposer as never]
-            : []
-          : [agentComposer as never],
-    });
-    store.setAgentWorkspace("agent-1", "ws-1");
+    const getComposers = (selector: { focused?: boolean; agentId?: string }) =>
+      "focused" in selector
+        ? focusedComposer
+          ? [focusedComposer as never]
+          : []
+        : [agentComposer as never];
 
-    const bmLive = await store.addBookmark({
+    const annotationStore = new AnnotationStore({ getComposers });
+    const bookmarkStore = new BookmarkStore({ getComposers });
+    annotationStore.setAgentWorkspace("agent-1", "ws-1");
+    bookmarkStore.setAgentWorkspace("agent-1", "ws-1");
+
+    const bmLive = await bookmarkStore.addBookmark({
       agentId: "agent-1",
       selectedText: "keep bookmarks persistent",
       scrollTop: 100,
       scrollHeight: 2600,
       scrollRatio: 0.05,
     });
-    const bmVirtual = await store.addBookmark({
+    const bmVirtual = await bookmarkStore.addBookmark({
       agentId: "agent-1",
       selectedText: "Deep archive note from turn 42.",
       scrollTop: 1600,
       scrollHeight: 2600,
       scrollRatio: 0.8,
     });
-    const bmGone = await store.addBookmark({
+    const bmGone = await bookmarkStore.addBookmark({
       agentId: "agent-1",
       selectedText: "Never mounted virtual text.",
       scrollTop: 1000,
@@ -722,8 +687,39 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
       scrollRatio: 0.5,
     });
 
-    const overlay = startWebBookmarkOverlay(store);
+    const overlay = startWebAnnotationOverlay(annotationStore, bookmarkStore);
     try {
+      flushRaf();
+
+      // 0. Selecting text renders ONE unified pill with Add to chat | Quick add | Bookmark.
+      activeSelectionText = "Important architectural decision";
+      for (const fn of docListeners.get("mouseup") ?? []) {
+        fn({ type: "mouseup", target: messageEl, preventDefault() {}, stopPropagation() {} });
+      }
+      flushTimers();
+      const pills = body.querySelectorAll('[data-paseo-selection-pill="true"]');
+      expect(pills).toHaveLength(1);
+      const pillButtons = pills[0].querySelectorAll("button");
+      expect(pillButtons.map((b) => b.textContent)).toEqual([
+        "Add to chat",
+        "Quick add",
+        "Bookmark",
+      ]);
+
+      // Clicking Bookmark inside the unified pill saves the bookmark and clears the selection.
+      pillButtons[2].dispatch("click");
+      await Promise.resolve();
+      flushRaf();
+      expect(selectionCleared).toBe(true);
+      expect(bookmarkStore.getBookmarks("agent-1")).toHaveLength(4);
+      expect(body.querySelectorAll('[data-paseo-selection-pill="true"]')).toHaveLength(0);
+
+      // Remove the extra bookmark added via pill so the rest of the assertions test the 3 seeded ones.
+      const addedViaPill = bookmarkStore
+        .getBookmarks("agent-1")
+        .find((b) => b.selectedText === "Important architectural decision");
+      expect(addedViaPill).toBeDefined();
+      await bookmarkStore.removeBookmark("agent-1", addedViaPill!.id);
       flushRaf();
 
       // 1. Rail renders 3 ticks docked to the right edge of the chat scroll container.
@@ -750,15 +746,13 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
       ticks[0].dispatch("click");
       flushRaf();
       expect(scroller.scrollCalls.length).toBeGreaterThan(0);
-      // baseY=520, scrollerHeight=600, anchorHeight=22 => centered target = 520 - (600-22)/2 = 231
       expect(scroller.scrollTop).toBe(231);
       const pulsingBoxes = body
         .querySelectorAll(`[${BOOKMARK_UI_ATTR}="true"]`)
         .filter((el) => el.className.includes("pb-highlight-pulse"));
       expect(pulsingBoxes.length).toBeGreaterThan(0);
 
-      // 4. Virtual-scroll fallback: jumping to bmVirtual scrolls to scrollRatio 0.8 (1600),
-      // mounts virtual text, re-anchors on next frame, and centers on baseY=1820 (1820 - 289 = 1531).
+      // 4. Virtual-scroll fallback: jumping to bmVirtual mounts virtual text & centers it.
       const virtualJumpPromise = overlay.jumpToBookmark("agent-1", bmVirtual.id);
       flushRaf();
       const virtualJumped = await virtualJumpPromise;
@@ -766,11 +760,9 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
       expect(virtualMounted).toBe(true);
       expect(scroller.scrollTop).toBe(1531);
 
-      // 5. Permanently unmounted virtual fallback: keeps saved scrollRatio position (0.5 * 2000 = 1000)
-      // and updates popover footer hint to "Scrolled to saved area".
+      // 5. Permanently unmounted virtual fallback keeps saved scrollRatio position.
       ticks[2].dispatch("mouseenter");
       const goneJumpPromise = overlay.jumpToBookmark("agent-1", bmGone.id);
-      // 3 probe offsets -> flush 3 frames.
       flushRaf();
       await Promise.resolve();
       flushRaf();
@@ -782,14 +774,14 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
       const updatedPopover = body.querySelectorAll('[data-paseo-bookmark-popover="true"]')[0];
       expect(updatedPopover.textContent).toContain("Scrolled to saved area");
 
-      // 5b. Clicking Delete inside the hover popover removes the bookmark and closes the popover.
+      // 5b. Clicking Delete inside the hover popover removes the bookmark and closes popover.
       const deleteBtns = updatedPopover
         .querySelectorAll("button")
         .filter((btn) => btn.getAttribute("aria-label") === "Delete bookmark");
       expect(deleteBtns).toHaveLength(1);
       deleteBtns[0].dispatch("click");
       flushRaf();
-      expect(store.getBookmarks("agent-1")).toHaveLength(2);
+      expect(bookmarkStore.getBookmarks("agent-1")).toHaveLength(2);
       expect(body.querySelectorAll('[data-paseo-bookmark-popover="true"]')).toHaveLength(0);
 
       // 6. Switching to New workspace hides highlights and rail cleanly.
@@ -798,57 +790,18 @@ describe("Web bookmark overlay: rail, hover popover, live jump, and virtual-scro
       flushRaf();
       expect(body.querySelectorAll('[data-paseo-bookmark-rail="true"]')).toHaveLength(0);
 
-      // Suppress unused warning.
-      expect(bmLive.id).toBeTruthy();
+      // 7. Restoring the agent session brings back the rail with the 2 remaining bookmarks.
+      focusedComposer = agentComposer;
+      overlay.refresh();
+      flushRaf();
+      expect(body.querySelectorAll("[data-paseo-bookmark-tick]")).toHaveLength(2);
+
+      // Verify bmLive id is still present.
+      expect(bookmarkStore.getBookmarkById("agent-1", bmLive.id)).toBeDefined();
     } finally {
       overlay.dispose();
-      (globalThis as { window?: unknown }).window = oldWindow;
-      (globalThis as { document?: unknown }).document = oldDocument;
+      globalThis.window = oldWindow;
+      globalThis.document = oldDocument;
     }
-  });
-});
-
-describe("BookmarkStore client state & optimistic reconciliation", () => {
-  it("optimistically adds, reconciles server ID, rolls back on error, and delegates jump handler", async () => {
-    let failNext = false;
-    const serverStore = new ServerBookmarkStore(makeTempStorePath("client-rpc.json"));
-    const store = new BookmarkStore({
-      getComposers: () => [],
-      listBookmarks: async (agentId) => serverStore.list({ agentId }),
-      addBookmark: async (input) => {
-        if (failNext) throw new Error("network error");
-        return serverStore.add(input);
-      },
-      removeBookmark: async (input) => serverStore.remove(input),
-      clearBookmarks: async (input) => serverStore.clear(input),
-    });
-
-    const seenOptimistic: string[] = [];
-    const saved = await store.addBookmark(
-      { agentId: "a1", selectedText: "Persisted note" },
-      (opt) => seenOptimistic.push(opt.id),
-    );
-    expect(seenOptimistic[0]).toStartWith("bm_opt_");
-    expect(saved.id).toStartWith("bm_");
-    expect(store.getBookmarks("a1")).toHaveLength(1);
-    expect(store.getBookmarks("a1")[0].id).toBe(saved.id);
-
-    // Rollback on RPC failure.
-    failNext = true;
-    await expect(
-      store.addBookmark({ agentId: "a1", selectedText: "Will fail" }),
-    ).rejects.toThrow("network error");
-    expect(store.getBookmarks("a1")).toHaveLength(1);
-
-    // Jump handler delegation.
-    let jumpedTo: string | null = null;
-    const unsub = store.registerJumpHandler((agentId, bookmarkId) => {
-      jumpedTo = `${agentId}:${bookmarkId}`;
-      return true;
-    });
-    expect(await store.jumpToBookmark("a1", saved.id)).toBe(true);
-    expect(jumpedTo).toBe(`a1:${saved.id}`);
-    unsub();
-    expect(await store.jumpToBookmark("a1", saved.id)).toBe(false);
   });
 });

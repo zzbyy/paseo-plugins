@@ -1,20 +1,20 @@
-Annotation adds Codex-style inline text annotations to Paseo agent conversations. Select text anywhere in a session, attach an optional comment, accumulate multiple numbered annotations, and submit all of them together with your next message.
+Annotation adds Codex-style inline text annotations and persistent conversation bookmarks to Paseo agent sessions. Select text anywhere in a session to attach an optional comment (submitted with your next message) or save a persistent bookmark with warm-amber highlights, a right-side hairline navigation rail, hover previews, and click-to-jump.
 
 ## How it works
 
-On Paseo desktop and web, selecting text in an agent conversation opens a floating action pill with Add to chat and Quick add. Choosing Add to chat opens an inline comment bar above the selection. Confirmed annotations stay highlighted in the transcript with numbered badges that can be clicked to edit or remove individual comments.
+On Paseo desktop and web, selecting text in an agent conversation opens a unified floating pill with **Add to chat**, **Quick add**, and **Bookmark**:
 
-Every annotation for an agent is bundled into a single composer attachment snapshot and mirrored in a composer pill above the input box. Clicking the pill opens a popover listing all numbered quotes and comments with inline edit, delete, clear, and insert-as-text controls. Submitting your prompt sends the formatted annotations to the agent and clears the queue automatically.
-
-On mobile and native layouts where browser text selection is unavailable, the Annotate composer pill opens a sheet where you can pick recent assistant paragraphs or paste text and attach comments manually.
+- **Annotations**: Choosing **Add to chat** (or pressing `Alt+A` / `Cmd+Shift+A`) opens an inline comment bar with clipboard image paste support. Confirmed annotations appear as numbered blue badges and compact cards above the composer, attach automatically to your draft, and clear after the prompt is submitted.
+- **Bookmarks**: Choosing **Bookmark** (or pressing `Alt+Shift+B` or running `/bookmark`) saves the passage persistently across turns and restarts. Saved passages highlight in warm amber and appear on a minimal right-edge hairline rail with hover preview cards (copy, jump, delete) and smooth click-to-jump navigation.
+- **Unified Panel**: A single agent panel beside the chat offers **Annotations** and **Bookmarks** tabs so you can review, edit, jump to, or clear either list without taking extra tab space. On mobile and native layouts, the composer pill and panel also let you pick recent assistant paragraphs to annotate manually.
 
 ## Setup and requirements
 
-Requires Paseo daemon and app version 0.19.0 or later. No external accounts, tokens, or extra configuration are required.
+Requires Paseo daemon and app version 0.22.4 or later. No external accounts, tokens, or extra configuration are required.
 
 ## Capabilities, data, and limits
 
-- Registers a composer attachment source, a composer pill popover per live agent, an agent panel, the `/annotate` slash command, and Command Center actions in agent context.
-- Keeps annotations in memory on the client and mirrors them to the local plugin daemon subprocess for attachment search. No data is sent to any external service.
-- Clears stored annotations automatically when a prompt is submitted, when the attachment chip is dismissed from the composer, or when the agent is archived.
-- Inline DOM highlights and floating selection controls run on web and desktop clients only and do not mutate React-managed transcript nodes. Highlights re-anchor by surrounding text context if a tab is switched and remounted.
+- Registers a composer attachment source, a composer pill popover per live agent (on non-web clients), a unified agent panel (`Annotations` / `Bookmarks` tabs), `/annotate` and `/bookmark` slash commands, the `Alt+Shift+B` bookmark shortcut, and Command Center actions in agent context.
+- Keeps annotations in memory on the client and mirrors them to the local plugin daemon subprocess for attachment search, clearing them automatically on prompt submit, chip dismissal, or agent archive.
+- Persists bookmarks locally in `~/.local/state/paseo-annotation/bookmarks.json` with `0600` permissions (automatically migrating any existing `~/.local/state/paseo-bookmark/bookmarks.json`). No data is sent to any external service.
+- Inline DOM highlights, floating selection controls, and the bookmark rail run on web and desktop clients only and do not mutate React-managed transcript nodes. Highlights re-anchor by surrounding text context when tabs remount.

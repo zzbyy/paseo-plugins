@@ -31,6 +31,10 @@ function defaultStorePath(): string {
   if (fromEnv && fromEnv.length > 0) {
     return fromEnv;
   }
+  return join(homedir(), ".local", "state", "paseo-annotation", "bookmarks.json");
+}
+
+function legacyBookmarkStorePath(): string {
   return join(homedir(), ".local", "state", "paseo-bookmark", "bookmarks.json");
 }
 
@@ -50,10 +54,21 @@ function sanitizeRatio(value: number | undefined): number | undefined {
 
 export class ServerBookmarkStore {
   private readonly storePath: string;
+  private readonly legacyFallbackPath: string | null;
   private readonly byAgent = new Map<string, Bookmark[]>();
 
-  constructor(storePath?: string) {
+  constructor(storePath?: string, legacyFallbackPath?: string | null) {
+    const explicit = Boolean(
+      (storePath && storePath.trim().length > 0) ||
+        process.env.PASEO_BOOKMARK_STORE_PATH?.trim(),
+    );
     this.storePath = storePath && storePath.trim().length > 0 ? storePath : defaultStorePath();
+    this.legacyFallbackPath =
+      legacyFallbackPath !== undefined
+        ? legacyFallbackPath
+        : explicit
+          ? null
+          : legacyBookmarkStorePath();
     this.loadFromDisk();
   }
 
@@ -143,16 +158,28 @@ export class ServerBookmarkStore {
   }
 
   private loadFromDisk(): void {
-    if (!existsSync(this.storePath)) {
-      return;
+    let sourcePath = this.storePath;
+    let migratedFromLegacy = false;
+
+    if (!existsSync(sourcePath)) {
+      if (
+        this.legacyFallbackPath &&
+        this.legacyFallbackPath !== this.storePath &&
+        existsSync(this.legacyFallbackPath)
+      ) {
+        sourcePath = this.legacyFallbackPath;
+        migratedFromLegacy = true;
+      } else {
+        return;
+      }
     }
 
     try {
-      const raw = readFileSync(this.storePath, "utf8");
+      const raw = readFileSync(sourcePath, "utf8");
       if (!raw.trim()) return;
       const parsed = JSON.parse(raw) as Partial<PersistedBookmarkFile> | null;
       if (!parsed || typeof parsed !== "object" || !parsed.byAgent || typeof parsed.byAgent !== "object") {
-        console.error(`[paseo-bookmark] Ignoring malformed bookmark store at ${this.storePath}`);
+        console.error(`[paseo-annotation] Ignoring malformed bookmark store at ${sourcePath}`);
         return;
       }
 
@@ -174,8 +201,12 @@ export class ServerBookmarkStore {
           this.byAgent.set(agentId, validItems);
         }
       }
+
+      if (migratedFromLegacy && this.byAgent.size > 0) {
+        this.persistToDisk();
+      }
     } catch (error) {
-      console.error(`[paseo-bookmark] Failed to load bookmark store at ${this.storePath}:`, error);
+      console.error(`[paseo-annotation] Failed to load bookmark store at ${sourcePath}:`, error);
       this.byAgent.clear();
     }
   }

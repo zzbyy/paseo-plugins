@@ -3,8 +3,12 @@ import type {
   PluginClientContext,
 } from "@getpaseo/plugin/client";
 import { Platform } from "react-native";
+import { createClientBookmarkStore } from "./client/bookmark-store";
 import { createComposerSyncComponent } from "./client/composer-sync";
-import { createAnnotationPanelComponent } from "./client/panel";
+import {
+  annotationPanelParamsSchema,
+  createAnnotationPanelComponent,
+} from "./client/panel";
 import { createAnnotationPopoverComponent } from "./client/popover";
 import { createClientAnnotationStore } from "./client/store";
 import {
@@ -19,14 +23,20 @@ import {
 
 const PANEL_ID = "annotations";
 const PILL_ID = "annotations";
+const ACTION_BOOKMARK_SELECTION = "bookmark-selection";
 
 export default function contribute(client: PluginClientContext) {
   const store = createClientAnnotationStore(client, getWebLocationHint);
-  const webOverlay = startWebAnnotationOverlay(store);
+  const bookmarkStore = createClientBookmarkStore(client, getWebLocationHint);
+  const webOverlay = startWebAnnotationOverlay(store, bookmarkStore);
 
   const AnnotationPopover = createAnnotationPopoverComponent(store);
-  const AnnotationPanel = createAnnotationPanelComponent(store);
-  const AnnotationComposerSync = createComposerSyncComponent(store, webOverlay.refresh);
+  const AnnotationPanel = createAnnotationPanelComponent(store, bookmarkStore);
+  const AnnotationComposerSync = createComposerSyncComponent(
+    store,
+    bookmarkStore,
+    webOverlay.refresh,
+  );
 
   client.addAttachmentSource(annotationsAttachmentSource);
   client.addComposerItem({
@@ -37,10 +47,11 @@ export default function contribute(client: PluginClientContext) {
     id: PANEL_ID,
     title: "Annotations",
     icon: "MessageSquareText",
+    params: annotationPanelParamsSchema,
     Component: AnnotationPanel,
   });
 
-  // Track live agents and manage one composer pill per agent.
+  // Track live agents and manage one composer pill per agent (non-web).
   const pills = new Map<string, PluginButtonRegistration>();
   const layoutUnsubs = new Map<string, () => void>();
   let stopped = false;
@@ -66,6 +77,7 @@ export default function contribute(client: PluginClientContext) {
       const unsub = handle.subscribe(() => {
         if (stopped) return;
         store.noteActiveWorkspace(workspaceId);
+        bookmarkStore.noteActiveWorkspace(workspaceId);
         const state = handle.get();
         const focusedTab = state.focusedTabId
           ? state.tabs.find((t) => t.id === state.focusedTabId)
@@ -73,6 +85,7 @@ export default function contribute(client: PluginClientContext) {
         const tabAgentId = focusedTab?.params?.agentId;
         if (typeof tabAgentId === "string" && tabAgentId.length > 0) {
           store.noteFocusedAgent(tabAgentId);
+          bookmarkStore.noteFocusedAgent(tabAgentId);
         }
         webOverlay.refresh();
       });
@@ -86,6 +99,7 @@ export default function contribute(client: PluginClientContext) {
     if (stopped || !agent.workspaceId) return;
     const workspaceId = agent.workspaceId;
     store.setAgentWorkspace(agent.id, workspaceId);
+    bookmarkStore.setAgentWorkspace(agent.id, workspaceId);
     watchWorkspaceLayout(workspaceId);
 
     const existing = pills.get(agent.id);
@@ -117,6 +131,7 @@ export default function contribute(client: PluginClientContext) {
     pills.get(agentId)?.remove();
     pills.delete(agentId);
     store.removeTrackedAgent(agentId);
+    bookmarkStore.removeTrackedAgent(agentId);
   };
 
   const unsubStore = store.subscribe(() => {
@@ -146,6 +161,13 @@ export default function contribute(client: PluginClientContext) {
             }
           }
           store.replaceTrackedAgents(tracked);
+          bookmarkStore.replaceTrackedAgents(tracked);
+          const focused =
+            store.resolveFocusedAgentId() ?? bookmarkStore.resolveFocusedAgentId();
+          if (focused) {
+            void bookmarkStore.ensureLoaded(focused);
+          }
+          webOverlay.refresh();
         },
         update: (message) => {
           if (stopped || message.type !== "agent_update") return;
@@ -155,12 +177,37 @@ export default function contribute(client: PluginClientContext) {
           } else {
             registerAgentPill(update.agent);
           }
+          webOverlay.refresh();
         },
       });
     })
     .catch((error) => {
       if (!stopped) console.error("[paseo-annotation] Agent observation failed", error);
     });
+
+  const openPanel = (
+    agentId: string,
+    workspaceLayout: ReturnType<PluginClientContext["workspaceLayout"]>,
+    tab: "annotations" | "bookmarks",
+  ) => {
+    store.noteFocusedAgent(agentId);
+    bookmarkStore.noteFocusedAgent(agentId);
+    workspaceLayout.open(
+      { panelId: PANEL_ID, params: { agentId, tab } },
+      { placement: { type: "beside" } },
+    );
+  };
+
+  const runBookmarkOrOpenPanel = async (
+    agentId: string,
+    workspaceLayout: ReturnType<PluginClientContext["workspaceLayout"]>,
+  ) => {
+    store.noteFocusedAgent(agentId);
+    bookmarkStore.noteFocusedAgent(agentId);
+    const saved = await webOverlay.bookmarkCurrentSelection();
+    if (saved) return;
+    openPanel(agentId, workspaceLayout, "bookmarks");
+  };
 
   // Slash command: /annotate [optional comment]
   client.addSlashCommand({
@@ -170,6 +217,7 @@ export default function contribute(client: PluginClientContext) {
     context: "agent",
     onSubmit({ args, agent, workspaceLayout }) {
       store.noteFocusedAgent(agent.id);
+      bookmarkStore.noteFocusedAgent(agent.id);
       const selected = getCurrentWebSelectionText();
       if (selected) {
         if (args.trim().length > 0) {
@@ -184,14 +232,22 @@ export default function contribute(client: PluginClientContext) {
           return;
         }
       }
-      workspaceLayout.open(
-        { panelId: PANEL_ID, params: { agentId: agent.id } },
-        { placement: { type: "beside" } },
-      );
+      openPanel(agent.id, workspaceLayout, "annotations");
     },
   });
 
-  // Command Center actions for agent context.
+  // Slash command: /bookmark
+  client.addSlashCommand({
+    name: "bookmark",
+    description: "Bookmark selected text or open the bookmarks tab",
+    argumentHint: "",
+    context: "agent",
+    async onSubmit({ agent, workspaceLayout }) {
+      await runBookmarkOrOpenPanel(agent.id, workspaceLayout);
+    },
+  });
+
+  // Command Center actions for annotations.
   client.addCommandCenterItem({
     id: "annotate-selection",
     title: "Annotate selected text",
@@ -200,13 +256,11 @@ export default function contribute(client: PluginClientContext) {
     context: "agent",
     onSelect({ agent, workspaceLayout }) {
       store.noteFocusedAgent(agent.id);
+      bookmarkStore.noteFocusedAgent(agent.id);
       if (webOverlay.openForCurrentSelection()) {
         return;
       }
-      workspaceLayout.open(
-        { panelId: PANEL_ID, params: { agentId: agent.id } },
-        { placement: { type: "beside" } },
-      );
+      openPanel(agent.id, workspaceLayout, "annotations");
     },
   });
 
@@ -229,6 +283,64 @@ export default function contribute(client: PluginClientContext) {
     context: "agent",
     onSelect({ agent }) {
       store.clearForAgent(agent.id);
+    },
+  });
+
+  // Action + customizable shortcut (Alt+Shift+B) + Command Center items for bookmarks.
+  const supportsActions = typeof client.addAction === "function";
+  if (supportsActions) {
+    client.addAction({
+      id: ACTION_BOOKMARK_SELECTION,
+      title: "Bookmark selected text",
+      icon: "Bookmark",
+      context: "agent",
+      async run({ agent, workspaceLayout }) {
+        await runBookmarkOrOpenPanel(agent.id, workspaceLayout);
+      },
+    });
+    if (typeof client.addKeybinding === "function") {
+      client.addKeybinding({
+        action: ACTION_BOOKMARK_SELECTION,
+        combo: "Alt+Shift+B",
+      });
+    }
+    client.addCommandCenterItem({
+      id: "bookmark-selection-cmd",
+      action: ACTION_BOOKMARK_SELECTION,
+      keywords: ["bookmark", "highlight", "pin", "save", "passage"],
+    });
+  } else {
+    client.addCommandCenterItem({
+      id: "bookmark-selection-cmd",
+      title: "Bookmark selected text",
+      icon: "Bookmark",
+      keywords: ["bookmark", "highlight", "pin", "save", "passage"],
+      context: "agent",
+      async onSelect({ agent, workspaceLayout }) {
+        await runBookmarkOrOpenPanel(agent.id, workspaceLayout);
+      },
+    });
+  }
+
+  client.addCommandCenterItem({
+    id: "open-bookmarks-panel",
+    title: "Open bookmarks",
+    icon: "Bookmark",
+    keywords: ["bookmarks", "saved", "list", "rail", "jump", "annotations"],
+    context: "agent",
+    onSelect({ agent, workspaceLayout }) {
+      openPanel(agent.id, workspaceLayout, "bookmarks");
+    },
+  });
+
+  client.addCommandCenterItem({
+    id: "clear-bookmarks",
+    title: "Clear all bookmarks",
+    icon: "Trash2",
+    keywords: ["bookmarks", "clear", "reset", "remove"],
+    context: "agent",
+    async onSelect({ agent }) {
+      await bookmarkStore.clearForAgent(agent.id);
     },
   });
 

@@ -1,13 +1,19 @@
 import { useComposer, useComposers, type PluginComposerItemProps } from "@getpaseo/plugin/client";
 import { useEffect, useLayoutEffect, useRef } from "react";
+import type { BookmarkStore } from "./bookmark-store";
 import type { AnnotationStore } from "./store";
 
 /**
- * Headless composer item that keeps the active host theme in sync and detects
- * when the user submits the composer or clicks [x] on the annotation attachment chip.
+ * Headless composer item that keeps the active host theme in sync for both
+ * annotations and bookmarks, triggers overlay refreshes on focus/context changes,
+ * and detects when the user submits the composer or clicks [x] on the annotation chip.
  * Renders null so it occupies zero toolbar space and creates no overflow entry.
  */
-export function createComposerSyncComponent(store: AnnotationStore, refresh: () => void) {
+export function createComposerSyncComponent(
+  store: AnnotationStore,
+  bookmarkStore: BookmarkStore,
+  refresh: () => void,
+) {
   return function AnnotationComposerSync({ theme }: PluginComposerItemProps) {
     const composer = useComposer();
     const [focused] = useComposers({ focused: true });
@@ -22,6 +28,7 @@ export function createComposerSyncComponent(store: AnnotationStore, refresh: () 
 
     useEffect(() => {
       store.setTheme(theme);
+      bookmarkStore.setTheme(theme);
     }, [theme]);
 
     useEffect(() => {

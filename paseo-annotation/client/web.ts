@@ -1,14 +1,18 @@
-import { createCardRow, cardStyles } from "./cards";
-import { ImageDraft } from "./images";
 import { Platform } from "react-native";
+import { type Annotation } from "../shared/annotations";
 import {
-  type Annotation,
-} from "../shared/annotations";
+  type Bookmark,
+  formatBookmarkTime,
+  truncateBookmarkText,
+} from "../shared/bookmarks";
+import type { BookmarkStore } from "./bookmark-store";
+import { cardStyles, createCardRow } from "./cards";
+import { ImageDraft } from "./images";
 import type { AnnotationStore } from "./store";
 
 // This plugin typechecks without the DOM library. Declare only the minimal DOM shapes used here.
 
-interface WebRect {
+export interface WebRect {
   left: number;
   top: number;
   right: number;
@@ -21,14 +25,14 @@ interface WebStyle {
   [prop: string]: string;
 }
 
-interface WebNode {
+export interface WebNode {
   nodeType: number;
   textContent: string | null;
   parentElement: WebElement | null;
   isConnected?: boolean;
 }
 
-interface WebElement extends WebNode {
+export interface WebElement extends WebNode {
   tagName: string;
   checkVisibility?(options: { opacityProperty: boolean; visibilityProperty: boolean }): boolean;
   style: WebStyle;
@@ -52,10 +56,11 @@ interface WebElement extends WebNode {
   remove(): void;
   focus(): void;
   select?(): void;
+  scrollTo?(options: { top?: number; left?: number; behavior?: "auto" | "smooth" }): void;
   getBoundingClientRect(): WebRect;
   addEventListener(type: string, listener: (event: WebEvent) => void, capture?: boolean): void;
   removeEventListener(type: string, listener: (event: WebEvent) => void, capture?: boolean): void;
-  querySelectorAll(selector: string): Iterable<WebElement>;
+  querySelectorAll?(selector: string): Iterable<WebElement>;
 }
 
 interface WebEvent {
@@ -72,7 +77,7 @@ interface WebEvent {
   stopPropagation(): void;
 }
 
-interface WebRange {
+export interface WebRange {
   collapsed: boolean;
   startContainer: WebNode;
   startOffset: number;
@@ -101,25 +106,51 @@ interface WebTreeWalker {
   nextNode(): WebNode | null;
 }
 
-interface WebDocument {
+export interface WebDocument {
   body: WebElement | null;
   createElement(tagName: string): WebElement;
   createRange(): WebRange;
   createTreeWalker(root: WebNode, whatToShow: number): WebTreeWalker;
+  querySelectorAll?(selector: string): Iterable<WebElement>;
   addEventListener(type: string, listener: (event: WebEvent) => void, capture?: boolean): void;
   removeEventListener(type: string, listener: (event: WebEvent) => void, capture?: boolean): void;
+}
+
+interface WebMutationRecord {
+  target: WebNode;
+}
+
+interface WebMutationObserver {
+  observe(
+    target: WebNode,
+    options: { childList?: boolean; subtree?: boolean; characterData?: boolean },
+  ): void;
+  disconnect(): void;
 }
 
 interface WebWindow {
   innerWidth: number;
   innerHeight: number;
   location?: { href?: string };
+  navigator?: {
+    clipboard?: {
+      writeText?(text: string): Promise<void>;
+    };
+  };
+  matchMedia?(query: string): { matches: boolean };
+  MutationObserver?: new (
+    callback: (records: WebMutationRecord[]) => void,
+  ) => WebMutationObserver;
   getSelection(): WebSelection | null;
   getComputedStyle(el: WebElement): {
     overflowY?: string;
     overflowX?: string;
     overflow?: string;
     cursor?: string;
+    pointerEvents?: string;
+    opacity?: string;
+    visibility?: string;
+    display?: string;
   };
   requestAnimationFrame(cb: () => void): number;
   cancelAnimationFrame(id: number): void;
@@ -129,10 +160,18 @@ interface WebWindow {
   removeEventListener(type: string, listener: (event: WebEvent) => void, capture?: boolean): void;
 }
 
-const UI_ATTR = "data-paseo-annotation-ui";
+export const UI_ATTR = "data-paseo-annotation-ui";
+export const BOOKMARK_UI_ATTR = "data-paseo-bookmark-ui";
 const HOVER_CARD_ATTR = "data-paseo-annotation-hover-card";
+const SELECTION_PILL_ATTR = "data-paseo-selection-pill";
+const RAIL_ATTR = "data-paseo-bookmark-rail";
+const POPOVER_ATTR = "data-paseo-bookmark-popover";
+const TICK_ATTR = "data-paseo-bookmark-tick";
+
 const NODE_FILTER_SHOW_TEXT = 4;
 const CONTEXT_WINDOW_CHARS = 32;
+const RAIL_WIDTH = 24;
+const RAIL_EDGE_INSET = 14;
 
 const OVERLAY_STYLES_CSS = `
 .pa-preview {display:none}
@@ -181,6 +220,40 @@ const OVERLAY_STYLES_CSS = `
     transform: scale(1);
   }
 }
+@keyframes pb-popover-in {
+  0% {
+    opacity: 0;
+    transform: translateX(6px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+@keyframes pb-tick-in {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.35);
+  }
+  100% {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+@keyframes pb-highlight-pulse {
+  0% {
+    background-color: rgba(245, 158, 11, 0.56);
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.42), 0 0 18px rgba(245, 158, 11, 0.48);
+  }
+  55% {
+    background-color: rgba(245, 158, 11, 0.40);
+    box-shadow: 0 0 0 5px rgba(245, 158, 11, 0.22), 0 0 22px rgba(245, 158, 11, 0.30);
+  }
+  100% {
+    background-color: rgba(245, 158, 11, 0.24);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0);
+  }
+}
 .pa-anim-pop-in {
   animation: pa-pop-in 190ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
   transform-origin: left bottom;
@@ -200,6 +273,25 @@ const OVERLAY_STYLES_CSS = `
 .pa-anim-badge-in {
   animation: pa-badge-in 220ms cubic-bezier(0.34, 1.56, 0.64, 1) forwards;
 }
+.pb-anim-popover-in {
+  animation: pb-popover-in 155ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: right center;
+}
+.pb-anim-tick-in {
+  animation: pb-tick-in 210ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: right center;
+}
+.pb-highlight-pulse {
+  animation: pb-highlight-pulse 1100ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.pb-tick-bar {
+  transition: width 140ms cubic-bezier(0.16, 1, 0.3, 1),
+              opacity 140ms ease,
+              background-color 140ms ease;
+}
+.pb-rail::-webkit-scrollbar {
+  display: none;
+}
 .pa-submit-btn {
   transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), opacity 120ms ease;
 }
@@ -209,10 +301,12 @@ const OVERLAY_STYLES_CSS = `
 .pa-submit-btn:active {
   transform: scale(0.93);
 }
-.pa-icon-btn {
+.pa-icon-btn,
+.pb-icon-btn {
   transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
 }
-.pa-icon-btn:active {
+.pa-icon-btn:active,
+.pb-icon-btn:active {
   transform: scale(0.92);
 }
 .pa-comment-input::placeholder {
@@ -223,8 +317,17 @@ const OVERLAY_STYLES_CSS = `
   .pa-anim-pill-in,
   .pa-anim-pop-out,
   .pa-anim-card-in,
-  .pa-anim-badge-in {
+  .pa-anim-badge-in,
+  .pb-anim-popover-in,
+  .pb-anim-tick-in,
+  .pb-highlight-pulse {
     animation: none !important;
+  }
+  .pb-tick-bar,
+  .pb-rail,
+  .pa-icon-btn,
+  .pb-icon-btn {
+    transition: none !important;
   }
 }
 `;
@@ -241,13 +344,40 @@ export function getWebLocationHint(): string {
   return globals?.win.location?.href ?? "";
 }
 
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  const globals = getWebGlobals();
+  if (!globals) return false;
+  try {
+    const clip =
+      globals.win.navigator?.clipboard ??
+      (
+        globalThis as unknown as {
+          navigator?: { clipboard?: { writeText?(t: string): Promise<void> } };
+        }
+      ).navigator?.clipboard;
+    if (clip && typeof clip.writeText === "function") {
+      await clip.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below if unavailable.
+  }
+  return false;
+}
+
 export function getCurrentWebSelectionText(): string {
   const globals = getWebGlobals();
   if (!globals) return "";
   const sel = globals.win.getSelection();
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) return "";
   const range = sel.getRangeAt(0);
-  if (isExcludedNode(range.commonAncestorContainer)) return "";
+  if (
+    isExcludedNode(range.commonAncestorContainer) ||
+    isExcludedNode(range.startContainer) ||
+    isExcludedNode(range.endContainer)
+  ) {
+    return "";
+  }
   return sel.toString().trim();
 }
 
@@ -257,10 +387,11 @@ function nodeToElement(node: WebNode | null): WebElement | null {
   return node.parentElement;
 }
 
-function isExcludedNode(node: WebNode | null): boolean {
+export function isExcludedNode(node: WebNode | null): boolean {
   const el = nodeToElement(node);
   if (!el) return true;
   if (el.closest(`[${UI_ATTR}="true"]`)) return true;
+  if (el.closest(`[${BOOKMARK_UI_ATTR}="true"]`)) return true;
   if (
     el.closest(
       'input, textarea, select, option, [contenteditable="true"], [contenteditable=""], [role="textbox"], [role="dialog"], [aria-modal="true"], nav, [role="navigation"]',
@@ -269,6 +400,18 @@ function isExcludedNode(node: WebNode | null): boolean {
     return true;
   }
   return false;
+}
+
+function isElementVisible(el: WebElement): boolean {
+  if (el.isConnected === false) return false;
+  if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+  if (
+    typeof el.checkVisibility === "function" &&
+    el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) === false
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function extractSelectionContext(range: WebRange): {
@@ -292,8 +435,9 @@ function extractSelectionContext(range: WebRange): {
 function findScrollContainer(win: WebWindow, node: WebNode): WebElement | null {
   let el = nodeToElement(node);
   while (el && el.tagName !== "BODY" && el.tagName !== "HTML") {
-    const computed = win.getComputedStyle(el);
-    const overflowY = computed.overflowY ?? computed.overflow ?? "";
+    const computed =
+      typeof win.getComputedStyle === "function" ? win.getComputedStyle(el) : {};
+    const overflowY = computed.overflowY ?? computed.overflow ?? el.style.overflowY ?? "";
     if (
       (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") &&
       el.scrollHeight > el.clientHeight + 2
@@ -303,6 +447,43 @@ function findScrollContainer(win: WebWindow, node: WebNode): WebElement | null {
     el = el.parentElement;
   }
   return null;
+}
+
+function findPrimaryChatScrollContainer(
+  win: WebWindow,
+  doc: WebDocument,
+): WebElement | null {
+  if (!doc.body || typeof doc.querySelectorAll !== "function") return null;
+  let best: WebElement | null = null;
+  let bestScore = -1;
+
+  for (const el of doc.querySelectorAll("div, main, section")) {
+    if (
+      el.closest(`[${UI_ATTR}="true"]`) ||
+      el.closest(`[${BOOKMARK_UI_ATTR}="true"]`) ||
+      el.closest('nav, [role="navigation"], [role="dialog"], [aria-modal="true"]')
+    ) {
+      continue;
+    }
+    if (!isElementVisible(el)) continue;
+    const computed =
+      typeof win.getComputedStyle === "function" ? win.getComputedStyle(el) : {};
+    const overflowY = computed.overflowY ?? computed.overflow ?? el.style.overflowY ?? "";
+    if (overflowY !== "auto" && overflowY !== "scroll" && overflowY !== "overlay") {
+      continue;
+    }
+    if (el.scrollHeight <= el.clientHeight + 2) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 220 || rect.height < 180) continue;
+    const area = rect.width * rect.height;
+    const centerBias = rect.left + rect.width / 2 > win.innerWidth * 0.25 ? 1.15 : 1;
+    const score = area * centerBias;
+    if (score > bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+  return best;
 }
 
 function intersectRect(a: WebRect, b: WebRect): WebRect | null {
@@ -340,12 +521,15 @@ function getRangeAnchorRect(range: WebRange): WebRect {
 }
 
 /**
- * Re-anchors an annotation in the current DOM if React remounted its message node
- * (for example after switching tabs and coming back).
+ * Re-anchors an annotation or bookmark in the current DOM using selectedText plus
+ * contextBefore / contextAfter disambiguation.
  */
-function reanchorAnnotationRange(doc: WebDocument, annotation: Annotation): WebRange | null {
+export function reanchorTextRange(
+  doc: WebDocument,
+  target: { selectedText: string; contextBefore?: string; contextAfter?: string },
+): WebRange | null {
   if (!doc.body) return null;
-  const needle = annotation.selectedText;
+  const needle = target.selectedText;
   if (!needle) return null;
 
   interface TextSegment {
@@ -380,16 +564,24 @@ function reanchorAnnotationRange(doc: WebDocument, annotation: Annotation): WebR
     const idx = fullText.indexOf(needle, searchFrom);
     if (idx === -1) break;
     let score = 0;
-    if (annotation.contextBefore) {
+    if (target.contextBefore) {
       const beforeSlice = fullText.slice(Math.max(0, idx - CONTEXT_WINDOW_CHARS * 2), idx);
-      if (beforeSlice.includes(annotation.contextBefore)) score += 2;
+      if (beforeSlice.endsWith(target.contextBefore)) {
+        score += 4;
+      } else if (beforeSlice.includes(target.contextBefore)) {
+        score += 2;
+      }
     }
-    if (annotation.contextAfter) {
+    if (target.contextAfter) {
       const afterSlice = fullText.slice(
         idx + needle.length,
         idx + needle.length + CONTEXT_WINDOW_CHARS * 2,
       );
-      if (afterSlice.includes(annotation.contextAfter)) score += 2;
+      if (afterSlice.startsWith(target.contextAfter)) {
+        score += 4;
+      } else if (afterSlice.includes(target.contextAfter)) {
+        score += 2;
+      }
     }
     if (score > bestScore) {
       bestScore = score;
@@ -424,9 +616,12 @@ function reanchorAnnotationRange(doc: WebDocument, annotation: Annotation): WebR
   }
 }
 
+export const reanchorBookmarkRange = reanchorTextRange;
+
 interface Palette {
   isDark: boolean;
   surface: string;
+  surfaceElevated: string;
   surfaceHover: string;
   border: string;
   foreground: string;
@@ -434,11 +629,18 @@ interface Palette {
   accent: string;
   accentForeground: string;
   danger: string;
+  success: string;
   highlightFill: string;
   badgeBg: string;
   badgeFg: string;
   checkBg: string;
   checkFg: string;
+  amber: string;
+  amberStrong: string;
+  amberSoft: string;
+  amberBorder: string;
+  bookmarkHighlightFill: string;
+  bookmarkHighlightBorder: string;
   shadow: string;
 }
 
@@ -459,8 +661,8 @@ function parseHexLuminance(color: string): number | null {
   return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
 }
 
-function getPalette(store: AnnotationStore): Palette {
-  const colors = store.getTheme()?.colors;
+function getPalette(store: AnnotationStore, bookmarkStore?: BookmarkStore): Palette {
+  const colors = store.getTheme()?.colors ?? bookmarkStore?.getTheme()?.colors;
   const surface0 = colors?.surface0 ?? "#ffffff";
   const lum = parseHexLuminance(surface0);
   const isDark = lum !== null ? lum < 0.45 : false;
@@ -468,6 +670,7 @@ function getPalette(store: AnnotationStore): Palette {
   return {
     isDark,
     surface: colors?.surface1 ?? (isDark ? "#1e1f23" : "#ffffff"),
+    surfaceElevated: colors?.surface1 ?? (isDark ? "#1c1c20" : "#ffffff"),
     surfaceHover: colors?.surface2 ?? (isDark ? "#2c2e33" : "#f4f4f5"),
     border: colors?.border ?? (isDark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.10)"),
     foreground: colors?.foreground ?? (isDark ? "#f4f4f5" : "#111111"),
@@ -475,11 +678,20 @@ function getPalette(store: AnnotationStore): Palette {
     accent: colors?.accent ?? "#0A84FF",
     accentForeground: colors?.accentForeground ?? "#ffffff",
     danger: colors?.statusDanger ?? "#ef4444",
+    success: colors?.statusSuccess ?? "#22c55e",
     highlightFill: isDark ? "rgba(59, 130, 246, 0.30)" : "rgba(59, 130, 246, 0.24)",
     badgeBg: isDark ? "#50baff" : "#168ff5",
     badgeFg: "#ffffff",
     checkBg: isDark ? "#f4f4f5" : "#111111",
     checkFg: isDark ? "#111111" : "#ffffff",
+    amber: isDark ? "#F59E0B" : "#D97706",
+    amberStrong: "#F59E0B",
+    amberSoft: isDark ? "rgba(245, 158, 11, 0.15)" : "rgba(245, 158, 11, 0.12)",
+    amberBorder: isDark ? "rgba(245, 158, 11, 0.36)" : "rgba(217, 119, 6, 0.30)",
+    bookmarkHighlightFill: isDark
+      ? "rgba(245, 158, 11, 0.28)"
+      : "rgba(245, 158, 11, 0.22)",
+    bookmarkHighlightBorder: "rgba(245, 158, 11, 0.65)",
     shadow: isDark
       ? "0 10px 32px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.34)"
       : "0 8px 28px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.06)",
@@ -497,8 +709,12 @@ function setStyles(el: WebElement, styles: Record<string, string>): void {
 }
 
 const CHECK_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
+const SMALL_CHECK_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
 const PENCIL_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"></path></svg>`;
 const TRASH_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path><line x1="10" x2="10" y1="11" y2="17"></line><line x1="14" x2="14" y1="11" y2="17"></line></svg>`;
+const BOOKMARK_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"></path></svg>`;
+const COPY_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></svg>`;
+const JUMP_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="m10 8 4 4-4 4"></path></svg>`;
 
 interface PendingDraft {
   agentId: string;
@@ -506,30 +722,52 @@ interface PendingDraft {
   selectedText: string;
   contextBefore?: string;
   contextAfter?: string;
+  scrollTop?: number;
+  scrollHeight?: number;
+  scrollRatio?: number;
 }
 
 export interface WebAnnotationController {
   openForCurrentSelection(initialComment?: string): boolean;
+  bookmarkCurrentSelection(): Promise<boolean>;
+  jumpToBookmark(agentId: string, bookmarkId: string): Promise<boolean>;
   refresh(): void;
   dispose(): void;
 }
 
-export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotationController {
+export function startWebAnnotationOverlay(
+  store: AnnotationStore,
+  bookmarkStore?: BookmarkStore,
+): WebAnnotationController {
   const globals = getWebGlobals();
   if (!globals) {
     return {
       openForCurrentSelection: () => false,
+      bookmarkCurrentSelection: async () => false,
+      jumpToBookmark: async () => false,
       refresh: () => {},
       dispose: () => {},
     };
   }
 
   const { win, doc } = globals;
-  function imageStrip(parent: WebElement, input: WebElement | null, images?: Annotation["images"], reposition?: () => void) {
+
+  function imageStrip(
+    parent: WebElement,
+    input: WebElement | null,
+    images?: Annotation["images"],
+    reposition?: () => void,
+  ) {
     const strip = doc.createElement("div");
     strip.setAttribute(UI_ATTR, "true");
-    setStyles(strip, { gap: "6px", flexWrap: "wrap", alignItems: "center", fontSize: "12px",
-      color: getPalette(store).foreground, padding: "4px 0" });
+    setStyles(strip, {
+      gap: "6px",
+      flexWrap: "wrap",
+      alignItems: "center",
+      fontSize: "12px",
+      color: getPalette(store, bookmarkStore).foreground,
+      padding: "4px 0",
+    });
     parent.appendChild(strip);
     const draft = new ImageDraft(store, render, images);
     function render() {
@@ -542,7 +780,12 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
           const img = doc.createElement("img");
           img.setAttribute("src", item.url);
           img.setAttribute("alt", `Image ${i + 1}`);
-          setStyles(img, { width: "100%", height: "100%", objectFit: "cover", borderRadius: "8px" });
+          setStyles(img, {
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            borderRadius: "8px",
+          });
           tile.appendChild(img);
         } else {
           tile.textContent = item.saved ? `Image ${i + 1}` : "…";
@@ -552,10 +795,21 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
           remove.setAttribute("type", "button");
           remove.setAttribute("aria-label", `Remove image ${i + 1}`);
           remove.textContent = "×";
-          setStyles(remove, { position: "absolute", top: "-3px", right: "-3px", width: "18px",
-            height: "18px", padding: "0", borderRadius: "50%", cursor: "pointer",
-            background: "#222", border: "1px solid #fff", color: "#fff", lineHeight: "14px" });
-          remove.addEventListener("click", e => {
+          setStyles(remove, {
+            position: "absolute",
+            top: "-3px",
+            right: "-3px",
+            width: "18px",
+            height: "18px",
+            padding: "0",
+            borderRadius: "50%",
+            cursor: "pointer",
+            background: "#222",
+            border: "1px solid #fff",
+            color: "#fff",
+            lineHeight: "14px",
+          });
+          remove.addEventListener("click", (e) => {
             e.stopPropagation();
             draft.remove(item);
             input.focus();
@@ -581,6 +835,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     return draft;
   }
 
+  // Annotation overlay state
   const rangesByAnnotationId = new Map<string, WebRange>();
   const animatedBadgeIds = new Set<string>();
 
@@ -593,11 +848,36 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
 
   let pendingDraft: PendingDraft | null = null;
   let editingBadgeId: string | null = null;
+
+  // Bookmark overlay state
+  const rangesByBookmarkId = new Map<string, WebRange>();
+  const animatedTickIds = new Set<string>();
+
+  let railEl: WebElement | null = null;
+  let isRailHovered = false;
+  let hoveredBookmarkId: string | null = null;
+  let hoveredTickRect: WebRect | null = null;
+
+  let bookmarkPopoverEl: WebElement | null = null;
+  let bookmarkPopoverId: string | null = null;
+  let bookmarkPopoverStatusHint: string | null = null;
+  let bookmarkPopoverCopiedId: string | null = null;
+  let bookmarkPopoverCloseTimer: number | null = null;
+  let bookmarkPopoverFeedbackTimer: number | null = null;
+
+  let pulsingBookmarkId: string | null = null;
+  let pulseTimer: number | null = null;
+  let lastKnownScroller: WebElement | null = null;
+
+  // Shared scheduling state
   let selectionTimer: number | null = null;
+  let mutationTimer: number | null = null;
   let rafId: number | null = null;
+  let renderedAgentId: string | null = null;
   let disposed = false;
 
   // Root overlay container owned solely by this plugin.
+  // Keep child indices [0..3] stable: styleTag, highlightsLayer, badgesLayer, floatingLayer.
   const root = doc.createElement("div");
   root.setAttribute(UI_ATTR, "true");
   setStyles(root, {
@@ -642,13 +922,44 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     zIndex: "9995",
   });
 
+  const railLayer = doc.createElement("div");
+  railLayer.setAttribute(UI_ATTR, "true");
+  railLayer.setAttribute(BOOKMARK_UI_ATTR, "true");
+  setStyles(railLayer, {
+    position: "fixed",
+    inset: "0",
+    pointerEvents: "none",
+    zIndex: "9993",
+  });
+
+  const bookmarkHighlightsLayer = doc.createElement("div");
+  bookmarkHighlightsLayer.setAttribute(UI_ATTR, "true");
+  bookmarkHighlightsLayer.setAttribute(BOOKMARK_UI_ATTR, "true");
+  setStyles(bookmarkHighlightsLayer, {
+    position: "fixed",
+    inset: "0",
+    pointerEvents: "none",
+    zIndex: "9989",
+  });
+
   root.appendChild(highlightsLayer);
   root.appendChild(badgesLayer);
   root.appendChild(floatingLayer);
+  root.appendChild(railLayer);
+  root.appendChild(bookmarkHighlightsLayer);
   doc.body!.appendChild(root);
 
   function clearElement(el: WebElement): void {
     el.innerHTML = "";
+  }
+
+  function prefersReducedMotion(): boolean {
+    if (typeof win.matchMedia !== "function") return false;
+    try {
+      return win.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    } catch {
+      return false;
+    }
   }
 
   function animateAndRemove(el: WebElement): void {
@@ -711,11 +1022,48 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     hoverAgentId = null;
   }
 
+  function cancelBookmarkPopoverCloseTimer(): void {
+    if (bookmarkPopoverCloseTimer !== null) {
+      win.clearTimeout(bookmarkPopoverCloseTimer);
+      bookmarkPopoverCloseTimer = null;
+    }
+  }
+
+  function closeBookmarkPopover(immediate = false): void {
+    cancelBookmarkPopoverCloseTimer();
+    hoveredBookmarkId = null;
+    hoveredTickRect = null;
+    bookmarkPopoverId = null;
+    bookmarkPopoverStatusHint = null;
+    if (!bookmarkPopoverEl) return;
+    const el = bookmarkPopoverEl;
+    bookmarkPopoverEl = null;
+    if (immediate) {
+      el.remove();
+    } else {
+      animateAndRemove(el);
+    }
+    updateRailTickStyles();
+  }
+
+  function scheduleBookmarkPopoverClose(delayMs = 200): void {
+    cancelBookmarkPopoverCloseTimer();
+    bookmarkPopoverCloseTimer = win.setTimeout(() => {
+      bookmarkPopoverCloseTimer = null;
+      closeBookmarkPopover();
+    }, delayMs);
+  }
+
   function closeAllPopovers(): void {
     closeSelectionPill();
     closeCommentBar();
     closeBadgeCard();
     closeHoverCard();
+    closeBookmarkPopover();
+  }
+
+  function resolveFocusedAgentId(): string | null {
+    return store.resolveFocusedAgentId() ?? bookmarkStore?.resolveFocusedAgentId() ?? null;
   }
 
   function positionFloatingAboveRect(
@@ -751,13 +1099,15 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   function getClippedRects(range: WebRange): WebRect[] {
     // Paseo can keep inactive transcripts mounted with measurable DOM ranges.
     const source = nodeToElement(range.startContainer);
-    if (!source || source.closest('[hidden], [inert], [aria-hidden="true"]') ||
-        source.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) {
+    if (!source || !isElementVisible(source)) {
       return [];
     }
     const raw = range.getClientRects();
     if (!raw || raw.length === 0) return [];
     const scroller = findScrollContainer(win, range.commonAncestorContainer);
+    if (scroller) {
+      lastKnownScroller = scroller;
+    }
     const viewport: WebRect = {
       left: 0,
       top: 0,
@@ -797,6 +1147,705 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     }
   }
 
+  function paintBookmarkRects(
+    rects: readonly WebRect[],
+    palette: Palette,
+    isPulsing: boolean,
+  ): void {
+    for (const r of rects) {
+      const box = doc.createElement("div");
+      box.setAttribute(UI_ATTR, "true");
+      box.setAttribute(BOOKMARK_UI_ATTR, "true");
+      if (isPulsing) {
+        box.className = "pb-highlight-pulse";
+      }
+      setStyles(box, {
+        position: "fixed",
+        left: `${Math.round(r.left)}px`,
+        top: `${Math.round(r.top)}px`,
+        width: `${Math.round(r.width)}px`,
+        height: `${Math.round(r.height)}px`,
+        backgroundColor: palette.bookmarkHighlightFill,
+        borderBottom: `2px solid ${palette.bookmarkHighlightBorder}`,
+        borderRadius: "2px",
+        boxSizing: "border-box",
+        pointerEvents: "none",
+      });
+      bookmarkHighlightsLayer.appendChild(box);
+    }
+  }
+
+  function resolveActiveScroller(): WebElement | null {
+    if (lastKnownScroller && isElementVisible(lastKnownScroller)) {
+      const rect = lastKnownScroller.getBoundingClientRect();
+      if (rect.width >= 180 && rect.height >= 120) {
+        return lastKnownScroller;
+      }
+    }
+    const discovered = findPrimaryChatScrollContainer(win, doc);
+    if (discovered) {
+      lastKnownScroller = discovered;
+      return discovered;
+    }
+    return null;
+  }
+
+  function scrollContainerTo(scroller: WebElement, targetTop: number, smooth: boolean): void {
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const clampedTop = clamp(Math.round(targetTop), 0, maxScroll);
+    if (typeof scroller.scrollTo === "function") {
+      scroller.scrollTo({
+        top: clampedTop,
+        behavior: smooth && !prefersReducedMotion() ? "smooth" : "auto",
+      });
+    } else {
+      scroller.scrollTop = clampedTop;
+    }
+  }
+
+  function centerRangeInScroller(range: WebRange, smooth: boolean): boolean {
+    const anchorRect = getRangeAnchorRect(range);
+    if (anchorRect.width < 1 && anchorRect.height < 1) return false;
+    const scroller =
+      findScrollContainer(win, range.commonAncestorContainer) ?? resolveActiveScroller();
+    if (!scroller) return true;
+    lastKnownScroller = scroller;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const targetTop =
+      scroller.scrollTop +
+      (anchorRect.top - scrollerRect.top) -
+      Math.max(0, (scrollerRect.height - anchorRect.height) / 2);
+    scrollContainerTo(scroller, targetTop, smooth);
+    return true;
+  }
+
+  function waitNextFrame(): Promise<void> {
+    return new Promise((resolve) => {
+      if (disposed) {
+        resolve();
+        return;
+      }
+      win.requestAnimationFrame(() => resolve());
+    });
+  }
+
+  function setTemporaryBookmarkPopoverHint(hint: string, durationMs = 2200): void {
+    bookmarkPopoverStatusHint = hint;
+    if (bookmarkPopoverFeedbackTimer !== null) {
+      win.clearTimeout(bookmarkPopoverFeedbackTimer);
+      bookmarkPopoverFeedbackTimer = null;
+    }
+    bookmarkPopoverFeedbackTimer = win.setTimeout(() => {
+      bookmarkPopoverFeedbackTimer = null;
+      if (bookmarkPopoverStatusHint === hint) {
+        bookmarkPopoverStatusHint = null;
+        if (bookmarkPopoverEl && bookmarkPopoverId && renderedAgentId && bookmarkStore) {
+          const bm = bookmarkStore.getBookmarkById(renderedAgentId, bookmarkPopoverId);
+          if (bm) {
+            const list = bookmarkStore.getBookmarks(renderedAgentId);
+            const idx = list.findIndex((item) => item.id === bm.id);
+            if (idx >= 0) {
+              renderBookmarkPopover(renderedAgentId, bm, idx, hoveredTickRect, {
+                animate: false,
+              });
+            }
+          }
+        }
+      }
+    }, durationMs);
+  }
+
+  function triggerBookmarkPulse(bookmarkId: string): void {
+    pulsingBookmarkId = bookmarkId;
+    if (pulseTimer !== null) {
+      win.clearTimeout(pulseTimer);
+      pulseTimer = null;
+    }
+    pulseTimer = win.setTimeout(() => {
+      pulseTimer = null;
+      if (pulsingBookmarkId === bookmarkId) {
+        pulsingBookmarkId = null;
+        scheduleRenderOverlays();
+      }
+    }, 1150);
+    scheduleRenderOverlays();
+  }
+
+  async function jumpToBookmark(agentId: string, bookmarkId: string): Promise<boolean> {
+    if (disposed || !bookmarkStore) return false;
+    const bookmark = bookmarkStore.getBookmarkById(agentId, bookmarkId);
+    if (!bookmark) return false;
+
+    // 1. Live DOM match (fast path).
+    let range = rangesByBookmarkId.get(bookmark.id);
+    if (!range || !isRangeLive(range)) {
+      const reanchored = reanchorTextRange(doc, bookmark);
+      if (reanchored) {
+        range = reanchored;
+        rangesByBookmarkId.set(bookmark.id, reanchored);
+      }
+    }
+
+    if (range && isRangeLive(range)) {
+      centerRangeInScroller(range, true);
+      triggerBookmarkPulse(bookmark.id);
+      scheduleRenderOverlays();
+      return true;
+    }
+
+    // 2. Virtual-scroll / long-chat fallback using saved scrollRatio / scrollTop.
+    const scroller = resolveActiveScroller();
+    if (!scroller) {
+      return false;
+    }
+
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    let savedTarget: number | null = null;
+    if (typeof bookmark.scrollRatio === "number" && Number.isFinite(bookmark.scrollRatio)) {
+      savedTarget = clamp(bookmark.scrollRatio, 0, 1) * maxScroll;
+    } else if (typeof bookmark.scrollTop === "number" && Number.isFinite(bookmark.scrollTop)) {
+      savedTarget = clamp(bookmark.scrollTop, 0, maxScroll);
+    }
+
+    if (savedTarget === null) {
+      return false;
+    }
+
+    scrollContainerTo(scroller, savedTarget, false);
+
+    const probeOffsets = [0, -scroller.clientHeight * 0.35, scroller.clientHeight * 0.35];
+    for (const offset of probeOffsets) {
+      if (disposed) return false;
+      if (offset !== 0) {
+        scrollContainerTo(scroller, savedTarget + offset, false);
+      }
+      await waitNextFrame();
+      if (disposed) return false;
+      const reanchored = reanchorTextRange(doc, bookmark);
+      if (reanchored && isRangeLive(reanchored)) {
+        rangesByBookmarkId.set(bookmark.id, reanchored);
+        centerRangeInScroller(reanchored, true);
+        triggerBookmarkPulse(bookmark.id);
+        scheduleRenderOverlays();
+        return true;
+      }
+    }
+
+    scrollContainerTo(scroller, savedTarget, false);
+    scheduleRenderOverlays();
+    setTemporaryBookmarkPopoverHint("Scrolled to saved area", 2600);
+    if (bookmarkPopoverEl && bookmarkPopoverId === bookmark.id) {
+      const list = bookmarkStore.getBookmarks(agentId);
+      const idx = list.findIndex((item) => item.id === bookmark.id);
+      if (idx >= 0) {
+        renderBookmarkPopover(agentId, bookmark, idx, hoveredTickRect, { animate: false });
+      }
+    }
+    return true;
+  }
+
+  function updateRailTickStyles(): void {
+    if (!railEl) return;
+    const palette = getPalette(store, bookmarkStore);
+
+    if (typeof railEl.querySelectorAll !== "function") return;
+    for (const btn of railEl.querySelectorAll(`[${TICK_ATTR}]`)) {
+      const id = btn.getAttribute(TICK_ATTR);
+      const isActive = id === hoveredBookmarkId || id === bookmarkPopoverId;
+      const isPulsing = id === pulsingBookmarkId;
+      const bar =
+        typeof btn.querySelectorAll === "function"
+          ? Array.from(btn.querySelectorAll("span"))[0]
+          : null;
+      if (!bar) continue;
+      if (isActive || isPulsing) {
+        setStyles(bar, {
+          width: "16px",
+          height: "2px",
+          opacity: "1",
+          backgroundColor: palette.amber,
+        });
+      } else {
+        setStyles(bar, {
+          width: isRailHovered ? "10px" : "8px",
+          height: "2px",
+          opacity: isRailHovered ? "0.62" : palette.isDark ? "0.42" : "0.38",
+          backgroundColor: palette.amber,
+        });
+      }
+    }
+  }
+
+  function renderBookmarkPopover(
+    agentId: string,
+    bookmark: Bookmark,
+    index: number,
+    tickRect: WebRect | null,
+    options: { animate?: boolean } = {},
+  ): void {
+    if (!bookmarkStore) return;
+    const palette = getPalette(store, bookmarkStore);
+    const cardWidth = Math.min(340, Math.max(252, win.innerWidth - 68));
+    const estHeight = 164;
+
+    const railRect = railEl?.getBoundingClientRect();
+    const anchorRight = railRect ? railRect.left - 10 : win.innerWidth - RAIL_WIDTH - 22;
+    const left = clamp(anchorRight - cardWidth, 12, Math.max(12, win.innerWidth - cardWidth - 12));
+    const anchorCenterY = tickRect
+      ? tickRect.top + tickRect.height / 2
+      : railRect
+        ? railRect.top + railRect.height / 2
+        : win.innerHeight / 2;
+    const top = clamp(
+      anchorCenterY - estHeight / 2,
+      12,
+      Math.max(12, win.innerHeight - estHeight - 12),
+    );
+
+    let card = bookmarkPopoverEl;
+    const isNew = !card;
+    if (!card) {
+      card = doc.createElement("div");
+      card.setAttribute(UI_ATTR, "true");
+      card.setAttribute(BOOKMARK_UI_ATTR, "true");
+      card.setAttribute(POPOVER_ATTR, "true");
+      card.addEventListener("mouseenter", () => {
+        cancelBookmarkPopoverCloseTimer();
+      });
+      card.addEventListener("mouseleave", () => {
+        scheduleBookmarkPopoverClose(200);
+      });
+      card.addEventListener("mousedown", (ev) => {
+        ev.stopPropagation();
+      });
+      floatingLayer.appendChild(card);
+      bookmarkPopoverEl = card;
+    }
+
+    bookmarkPopoverId = bookmark.id;
+
+    if (isNew && options.animate !== false) {
+      card.className = "pb-anim-popover-in";
+    } else if (isNew) {
+      card.className = "";
+    }
+
+    setStyles(card, {
+      position: "fixed",
+      left: `${Math.round(left)}px`,
+      top: `${Math.round(top)}px`,
+      width: `${Math.round(cardWidth)}px`,
+      backgroundColor: palette.surfaceElevated,
+      border: `1px solid ${palette.border}`,
+      borderRadius: "12px",
+      boxShadow: palette.shadow,
+      pointerEvents: "auto",
+      color: palette.foreground,
+      boxSizing: "border-box",
+      overflow: "hidden",
+    });
+
+    clearElement(card);
+
+    // Header
+    const header = doc.createElement("div");
+    header.setAttribute(UI_ATTR, "true");
+    header.setAttribute(BOOKMARK_UI_ATTR, "true");
+    setStyles(header, {
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: "8px",
+      padding: "9px 10px 8px 12px",
+      borderBottom: `1px solid ${palette.border}`,
+    });
+
+    const meta = doc.createElement("div");
+    meta.setAttribute(UI_ATTR, "true");
+    meta.setAttribute(BOOKMARK_UI_ATTR, "true");
+    setStyles(meta, {
+      display: "flex",
+      alignItems: "center",
+      gap: "7px",
+      minWidth: "0",
+    });
+
+    const badge = doc.createElement("span");
+    badge.setAttribute(UI_ATTR, "true");
+    badge.setAttribute(BOOKMARK_UI_ATTR, "true");
+    badge.textContent = `#${index + 1}`;
+    setStyles(badge, {
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      padding: "1px 7px",
+      borderRadius: "9999px",
+      backgroundColor: palette.amberSoft,
+      border: `1px solid ${palette.amberBorder}`,
+      color: palette.amberStrong,
+      fontSize: "11px",
+      fontWeight: "700",
+      lineHeight: "16px",
+      letterSpacing: "0.01em",
+    });
+
+    const timeEl = doc.createElement("span");
+    timeEl.setAttribute(UI_ATTR, "true");
+    timeEl.setAttribute(BOOKMARK_UI_ATTR, "true");
+    timeEl.textContent = formatBookmarkTime(bookmark.createdAt);
+    setStyles(timeEl, {
+      fontSize: "11px",
+      color: palette.foregroundMuted,
+      whiteSpace: "nowrap",
+    });
+
+    meta.appendChild(badge);
+    meta.appendChild(timeEl);
+
+    const actions = doc.createElement("div");
+    actions.setAttribute(UI_ATTR, "true");
+    actions.setAttribute(BOOKMARK_UI_ATTR, "true");
+    setStyles(actions, {
+      display: "flex",
+      alignItems: "center",
+      gap: "2px",
+      flexShrink: "0",
+    });
+
+    const createActionBtn = (
+      svg: string,
+      title: string,
+      hoverColor: string,
+      onClick: () => void,
+      activeColor?: string,
+    ): WebElement => {
+      const btn = doc.createElement("button");
+      btn.setAttribute(UI_ATTR, "true");
+      btn.setAttribute(BOOKMARK_UI_ATTR, "true");
+      btn.setAttribute("type", "button");
+      btn.className = "pb-icon-btn";
+      btn.title = title;
+      btn.setAttribute("aria-label", title);
+      btn.innerHTML = svg;
+      setStyles(btn, {
+        border: "none",
+        background: "transparent",
+        color: activeColor ?? palette.foregroundMuted,
+        cursor: "pointer",
+        padding: "5px",
+        borderRadius: "6px",
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+      });
+      btn.addEventListener("mouseenter", () => {
+        btn.style.backgroundColor = palette.surfaceHover;
+        btn.style.color = hoverColor;
+      });
+      btn.addEventListener("mouseleave", () => {
+        btn.style.backgroundColor = "transparent";
+        btn.style.color = activeColor ?? palette.foregroundMuted;
+      });
+      btn.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      });
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onClick();
+      });
+      return btn;
+    };
+
+    const isCopied = bookmarkPopoverCopiedId === bookmark.id;
+    const copyBtn = createActionBtn(
+      isCopied ? SMALL_CHECK_SVG : COPY_SVG,
+      isCopied ? "Copied" : "Copy text",
+      isCopied ? palette.success : palette.foreground,
+      () => {
+        void copyTextToClipboard(bookmark.selectedText).then((ok) => {
+          if (!ok || disposed) return;
+          bookmarkPopoverCopiedId = bookmark.id;
+          setTemporaryBookmarkPopoverHint("Copied to clipboard", 1400);
+          renderBookmarkPopover(agentId, bookmark, index, hoveredTickRect, { animate: false });
+          win.setTimeout(() => {
+            if (bookmarkPopoverCopiedId === bookmark.id) {
+              bookmarkPopoverCopiedId = null;
+              if (bookmarkPopoverEl && bookmarkPopoverId === bookmark.id) {
+                renderBookmarkPopover(agentId, bookmark, index, hoveredTickRect, {
+                  animate: false,
+                });
+              }
+            }
+          }, 1400);
+        });
+      },
+      isCopied ? palette.success : undefined,
+    );
+
+    const jumpBtn = createActionBtn(
+      JUMP_SVG,
+      "Jump to bookmark",
+      palette.amberStrong,
+      () => {
+        void jumpToBookmark(agentId, bookmark.id);
+      },
+    );
+
+    const deleteBtn = createActionBtn(
+      TRASH_SVG,
+      "Delete bookmark",
+      palette.danger,
+      () => {
+        rangesByBookmarkId.delete(bookmark.id);
+        animatedTickIds.delete(bookmark.id);
+        closeBookmarkPopover(true);
+        void bookmarkStore.removeBookmark(agentId, bookmark.id);
+      },
+    );
+
+    actions.appendChild(copyBtn);
+    actions.appendChild(jumpBtn);
+    actions.appendChild(deleteBtn);
+    header.appendChild(meta);
+    header.appendChild(actions);
+
+    // Body
+    const bodyWrap = doc.createElement("div");
+    bodyWrap.setAttribute(UI_ATTR, "true");
+    bodyWrap.setAttribute(BOOKMARK_UI_ATTR, "true");
+    setStyles(bodyWrap, {
+      padding: "10px 12px",
+      maxHeight: "220px",
+      overflowY: "auto",
+    });
+
+    const passage = doc.createElement("div");
+    passage.setAttribute(UI_ATTR, "true");
+    passage.setAttribute(BOOKMARK_UI_ATTR, "true");
+    passage.textContent = bookmark.selectedText;
+    setStyles(passage, {
+      borderLeft: `2.5px solid ${palette.amberStrong}`,
+      paddingLeft: "10px",
+      fontSize: "13px",
+      lineHeight: "1.55",
+      color: palette.foreground,
+      whiteSpace: "pre-wrap",
+      wordBreak: "break-word",
+    });
+    bodyWrap.appendChild(passage);
+
+    // Footer
+    const footer = doc.createElement("div");
+    footer.setAttribute(UI_ATTR, "true");
+    footer.setAttribute(BOOKMARK_UI_ATTR, "true");
+    footer.textContent = bookmarkPopoverStatusHint ?? "Click bar to jump";
+    setStyles(footer, {
+      padding: "6px 12px 8px 12px",
+      fontSize: "11px",
+      color: bookmarkPopoverStatusHint ? palette.amberStrong : palette.foregroundMuted,
+      borderTop: `1px solid ${palette.border}`,
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+    });
+
+    card.appendChild(header);
+    card.appendChild(bodyWrap);
+    card.appendChild(footer);
+
+    // Re-clamp vertically once real height is known.
+    const actualRect = card.getBoundingClientRect();
+    if (actualRect.height > 0) {
+      const clampedTop = clamp(
+        anchorCenterY - actualRect.height / 2,
+        12,
+        Math.max(12, win.innerHeight - actualRect.height - 12),
+      );
+      card.style.top = `${Math.round(clampedTop)}px`;
+    }
+  }
+
+  function renderBookmarkRail(
+    agentId: string,
+    bookmarks: readonly Bookmark[],
+    palette: Palette,
+  ): void {
+    clearElement(railLayer);
+    railEl = null;
+
+    if (bookmarks.length === 0) {
+      if (bookmarkPopoverEl) closeBookmarkPopover(true);
+      return;
+    }
+
+    const scroller = resolveActiveScroller();
+    const scrollerRect = scroller ? scroller.getBoundingClientRect() : null;
+    const hasValidScroller =
+      scrollerRect !== null && scrollerRect.width >= 180 && scrollerRect.height >= 120;
+
+    const railLeft = hasValidScroller
+      ? clamp(
+          Math.round(scrollerRect!.right - RAIL_WIDTH - RAIL_EDGE_INSET),
+          12,
+          Math.max(12, win.innerWidth - RAIL_WIDTH - 10),
+        )
+      : Math.max(12, win.innerWidth - RAIL_WIDTH - RAIL_EDGE_INSET);
+
+    const railCenterY = hasValidScroller
+      ? clamp(
+          Math.round(scrollerRect!.top + scrollerRect!.height / 2),
+          64,
+          Math.max(64, win.innerHeight - 64),
+        )
+      : Math.round(win.innerHeight / 2);
+
+    const maxRailHeight = hasValidScroller
+      ? Math.max(120, Math.round(scrollerRect!.height - 32))
+      : Math.max(120, Math.round(win.innerHeight - 96));
+
+    const rail = doc.createElement("div");
+    rail.setAttribute(UI_ATTR, "true");
+    rail.setAttribute(BOOKMARK_UI_ATTR, "true");
+    rail.setAttribute(RAIL_ATTR, "true");
+    rail.setAttribute("role", "navigation");
+    rail.setAttribute("aria-label", "Conversation bookmarks");
+    rail.className = "pb-rail";
+
+    setStyles(rail, {
+      position: "fixed",
+      left: `${railLeft}px`,
+      top: `${railCenterY}px`,
+      transform: "translateY(-50%)",
+      width: `${RAIL_WIDTH}px`,
+      maxHeight: `${maxRailHeight}px`,
+      overflowY: "auto",
+      overflowX: "hidden",
+      scrollbarWidth: "none",
+      display: "flex",
+      flexDirection: "column",
+      alignItems: "flex-end",
+      gap: "0px",
+      padding: "4px 0",
+      border: "none",
+      backgroundColor: "transparent",
+      boxShadow: "none",
+      pointerEvents: "auto",
+      boxSizing: "border-box",
+      userSelect: "none",
+    });
+
+    rail.addEventListener("mouseenter", () => {
+      cancelBookmarkPopoverCloseTimer();
+      isRailHovered = true;
+      updateRailTickStyles();
+    });
+
+    rail.addEventListener("mouseleave", () => {
+      isRailHovered = false;
+      updateRailTickStyles();
+      scheduleBookmarkPopoverClose(200);
+    });
+
+    rail.addEventListener("mousedown", (ev) => {
+      ev.stopPropagation();
+    });
+
+    bookmarks.forEach((bookmark, index) => {
+      const btn = doc.createElement("button");
+      btn.setAttribute(UI_ATTR, "true");
+      btn.setAttribute(BOOKMARK_UI_ATTR, "true");
+      btn.setAttribute(TICK_ATTR, bookmark.id);
+      btn.setAttribute("type", "button");
+      btn.setAttribute(
+        "aria-label",
+        `Bookmark #${index + 1}: ${truncateBookmarkText(bookmark.selectedText, 64)}`,
+      );
+      setStyles(btn, {
+        width: `${RAIL_WIDTH}px`,
+        height: "10px",
+        padding: "0",
+        margin: "0",
+        border: "none",
+        background: "transparent",
+        cursor: "pointer",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "flex-end",
+        flexShrink: "0",
+        outline: "none",
+      });
+
+      const bar = doc.createElement("span");
+      bar.setAttribute(UI_ATTR, "true");
+      bar.setAttribute(BOOKMARK_UI_ATTR, "true");
+      const isNewTick = !animatedTickIds.has(bookmark.id);
+      if (isNewTick) {
+        animatedTickIds.add(bookmark.id);
+        bar.className = "pb-tick-bar pb-anim-tick-in";
+      } else {
+        bar.className = "pb-tick-bar";
+      }
+
+      const isActive =
+        bookmark.id === hoveredBookmarkId ||
+        bookmark.id === bookmarkPopoverId ||
+        bookmark.id === pulsingBookmarkId;
+
+      setStyles(bar, {
+        display: "block",
+        width: isActive ? "16px" : isRailHovered ? "10px" : "8px",
+        height: "2px",
+        borderRadius: "1px",
+        backgroundColor: palette.amber,
+        opacity: isActive ? "1" : isRailHovered ? "0.62" : palette.isDark ? "0.42" : "0.38",
+        pointerEvents: "none",
+      });
+
+      btn.appendChild(bar);
+
+      btn.addEventListener("mouseenter", () => {
+        cancelBookmarkPopoverCloseTimer();
+        isRailHovered = true;
+        hoveredBookmarkId = bookmark.id;
+        hoveredTickRect = btn.getBoundingClientRect();
+        updateRailTickStyles();
+        renderBookmarkPopover(agentId, bookmark, index, hoveredTickRect, {
+          animate: bookmarkPopoverId !== bookmark.id,
+        });
+      });
+
+      btn.addEventListener("focus", () => {
+        cancelBookmarkPopoverCloseTimer();
+        hoveredBookmarkId = bookmark.id;
+        hoveredTickRect = btn.getBoundingClientRect();
+        updateRailTickStyles();
+        renderBookmarkPopover(agentId, bookmark, index, hoveredTickRect, {
+          animate: bookmarkPopoverId !== bookmark.id,
+        });
+      });
+
+      btn.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      });
+
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        hoveredBookmarkId = bookmark.id;
+        hoveredTickRect = btn.getBoundingClientRect();
+        void jumpToBookmark(agentId, bookmark.id);
+      });
+
+      rail.appendChild(btn);
+    });
+
+    railLayer.appendChild(rail);
+    railEl = rail;
+  }
+
   const positions = new WeakMap<Annotation, { scroller: WebElement; top: number }>();
   function rememberPosition(item: Annotation, range: WebRange) {
     const scroller = findScrollContainer(win, range.commonAncestorContainer);
@@ -807,13 +1856,20 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   function jumpToAnnotation(item: Annotation) {
     closeHoverCard(true);
     closeBadgeCard(true);
+    closeBookmarkPopover(true);
     const saved = positions.get(item);
     const request = ++jumpRequest;
     function locate(attempt: number) {
-      if (disposed || request !== jumpRequest || store.resolveFocusedAgentId() !== item.agentId ||
-          store.getAnnotationById(item.agentId, item.id) !== item) return;
+      if (
+        disposed ||
+        request !== jumpRequest ||
+        resolveFocusedAgentId() !== item.agentId ||
+        store.getAnnotationById(item.agentId, item.id) !== item
+      ) {
+        return;
+      }
       let range = rangesByAnnotationId.get(item.id);
-      if (!range || !isRangeLive(range)) range = reanchorAnnotationRange(doc, item) ?? undefined;
+      if (!range || !isRangeLive(range)) range = reanchorTextRange(doc, item) ?? undefined;
       if (range && isRangeLive(range)) {
         rangesByAnnotationId.set(item.id, range);
         const scroller = findScrollContainer(win, range.commonAncestorContainer);
@@ -828,23 +1884,38 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         if (rects.length) {
           const end = rects[rects.length - 1];
           const center = getRangeAnchorRect(range);
-          openBadgeEditorCard(item.agentId, item, store.getAnnotations(item.agentId).indexOf(item) + 1,
-            { ...center, top: end.top - 28, bottom: end.bottom });
+          openBadgeEditorCard(
+            item.agentId,
+            item,
+            store.getAnnotations(item.agentId).indexOf(item) + 1,
+            { ...center, top: end.top - 28, bottom: end.bottom },
+          );
           return;
         }
       }
       if (!attempt && saved?.scroller.isConnected) saved.scroller.scrollTop = saved.top;
       if (attempt < 8) win.setTimeout(() => locate(attempt + 1), 50);
-      else openBadgeEditorCard(item.agentId, item, store.getAnnotations(item.agentId).indexOf(item) + 1, null);
+      else {
+        openBadgeEditorCard(
+          item.agentId,
+          item,
+          store.getAnnotations(item.agentId).indexOf(item) + 1,
+          null,
+        );
+      }
     }
     locate(0);
   }
 
-  const cards = createCardRow(jumpToAnnotation, item => store.removeAnnotation(item.agentId, item.id),
-    button => {
+  const cards = createCardRow(
+    jumpToAnnotation,
+    (item) => store.removeAnnotation(item.agentId, item.id),
+    (button) => {
       if (hoverCardEl) return closeHoverCard(true);
       if (renderedAgentId) renderHoverCard(renderedAgentId, button as unknown as WebElement);
-    }, scheduleRenderOverlays);
+    },
+    scheduleRenderOverlays,
+  );
 
   function renderHoverCard(
     agentId: string,
@@ -857,7 +1928,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       return;
     }
 
-    const palette = getPalette(store);
+    const palette = getPalette(store, bookmarkStore);
     const chipRect = anchorEl.getBoundingClientRect();
     if (chipRect.width < 1 || chipRect.height < 1) {
       closeHoverCard(true);
@@ -865,7 +1936,11 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     }
 
     const cardWidth = Math.min(392, Math.max(280, win.innerWidth - 24));
-    const left = clamp(chipRect.right - cardWidth, 12, Math.max(12, win.innerWidth - cardWidth - 12));
+    const left = clamp(
+      chipRect.right - cardWidth,
+      12,
+      Math.max(12, win.innerWidth - cardWidth - 12),
+    );
     const bottom = clamp(win.innerHeight - chipRect.top + 8, 12, win.innerHeight - 60);
 
     let card = hoverCardEl;
@@ -981,9 +2056,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       body.appendChild(selLabel);
       body.appendChild(selText);
 
-
       const trimmedComment = annotation.comment.trim();
-
       if (trimmedComment.length > 0) {
         const commentLabel = doc.createElement("div");
         commentLabel.setAttribute(UI_ATTR, "true");
@@ -996,9 +2069,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
           marginTop: "8px",
         });
         body.appendChild(commentLabel);
-      }
 
-      if (trimmedComment.length > 0) {
         const commentEl = doc.createElement("div");
         commentEl.setAttribute(UI_ATTR, "true");
         commentEl.textContent = trimmedComment;
@@ -1089,8 +2160,15 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     clear.className = "pa-clear";
     clear.setAttribute("type", "button");
     clear.textContent = "Remove all";
-    setStyles(clear, { position: "sticky", bottom: "0", width: "100%", padding: "10px 16px",
-      textAlign: "right", backgroundColor: palette.surface, borderTop: "1px solid " + palette.border });
+    setStyles(clear, {
+      position: "sticky",
+      bottom: "0",
+      width: "100%",
+      padding: "10px 16px",
+      textAlign: "right",
+      backgroundColor: palette.surface,
+      borderTop: "1px solid " + palette.border,
+    });
     clear.addEventListener("click", () => {
       closeHoverCard(true);
       store.clearForAgent(agentId);
@@ -1098,34 +2176,45 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     card.appendChild(clear);
   }
 
-  let renderedAgentId: string | null = null;
-
   function renderOverlays(): void {
     if (disposed) return;
     rafId = null;
 
     clearElement(highlightsLayer);
     clearElement(badgesLayer);
+    clearElement(bookmarkHighlightsLayer);
 
-    const palette = getPalette(store);
+    const palette = getPalette(store, bookmarkStore);
 
-    const focusedAgentId = store.resolveFocusedAgentId();
+    const focusedAgentId = resolveFocusedAgentId();
     if (renderedAgentId !== focusedAgentId || !focusedAgentId) {
       ++jumpRequest;
       renderedAgentId = focusedAgentId;
       closeSelectionPill(true);
       closeBadgeCard(true);
       closeHoverCard(true);
+      closeBookmarkPopover(true);
       rangesByAnnotationId.clear();
       animatedBadgeIds.clear();
+      rangesByBookmarkId.clear();
+      animatedTickIds.clear();
+      pulsingBookmarkId = null;
+      lastKnownScroller = null;
+      if (focusedAgentId && bookmarkStore) {
+        void bookmarkStore.ensureLoaded(focusedAgentId);
+      }
     }
     if (pendingDraft && pendingDraft.agentId !== focusedAgentId) closeCommentBar(true);
     if (!focusedAgentId) {
       cards.dispose();
+      clearElement(railLayer);
+      railEl = null;
       return;
     }
     cards.update(store.getAnnotations(focusedAgentId), palette);
-    if (editingBadgeId && !store.getAnnotationById(focusedAgentId, editingBadgeId)) closeBadgeCard(true);
+    if (editingBadgeId && !store.getAnnotationById(focusedAgentId, editingBadgeId)) {
+      closeBadgeCard(true);
+    }
 
     // 1. Render temporary highlight for active comment draft.
     if (pendingDraft && isRangeLive(pendingDraft.range)) {
@@ -1152,7 +2241,51 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       }
     }
 
-    // 3. Render persistent highlights + numbered blue badges for focused agent.
+    // 2. Render persistent warm-amber highlights + right-side rail for bookmarks.
+    if (bookmarkStore) {
+      const bookmarks = bookmarkStore.getBookmarks(focusedAgentId);
+      const activeBookmarkIds = new Set(bookmarks.map((b) => b.id));
+      for (const id of rangesByBookmarkId.keys()) {
+        if (!activeBookmarkIds.has(id)) {
+          rangesByBookmarkId.delete(id);
+          animatedTickIds.delete(id);
+        }
+      }
+
+      for (const bookmark of bookmarks) {
+        let range = rangesByBookmarkId.get(bookmark.id);
+        if (!range || !isRangeLive(range)) {
+          const reanchored = reanchorTextRange(doc, bookmark);
+          if (reanchored) {
+            range = reanchored;
+            rangesByBookmarkId.set(bookmark.id, reanchored);
+          } else {
+            continue;
+          }
+        }
+        const rects = getClippedRects(range);
+        if (rects.length === 0) continue;
+        paintBookmarkRects(rects, palette, pulsingBookmarkId === bookmark.id);
+      }
+
+      renderBookmarkRail(focusedAgentId, bookmarks, palette);
+
+      if (bookmarkPopoverEl && bookmarkPopoverId) {
+        const idx = bookmarks.findIndex((item) => item.id === bookmarkPopoverId);
+        if (idx === -1) {
+          closeBookmarkPopover(true);
+        } else {
+          renderBookmarkPopover(focusedAgentId, bookmarks[idx], idx, hoveredTickRect, {
+            animate: false,
+          });
+        }
+      }
+    } else {
+      clearElement(railLayer);
+      railEl = null;
+    }
+
+    // 3. Render persistent highlights + numbered blue badges for focused agent annotations.
     const annotations = store.getAnnotations(focusedAgentId);
     const activeIds = new Set(annotations.map((a) => a.id));
 
@@ -1166,7 +2299,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     annotations.forEach((annotation, idx) => {
       let range = rangesByAnnotationId.get(annotation.id);
       if (!range || !isRangeLive(range)) {
-        const reanchored = reanchorAnnotationRange(doc, annotation);
+        const reanchored = reanchorTextRange(doc, annotation);
         if (reanchored) {
           range = reanchored;
           rangesByAnnotationId.set(annotation.id, reanchored);
@@ -1183,8 +2316,13 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         paintRects(rects, palette.highlightFill);
         const box = badgeCardEl.getBoundingClientRect();
         const end = rects[rects.length - 1];
-        positionFloatingAboveRect(badgeCardEl, { ...rects[0], top: end.top - 28, bottom: end.bottom },
-          box.width, box.height, { gap: 6 });
+        positionFloatingAboveRect(
+          badgeCardEl,
+          { ...rects[0], top: end.top - 28, bottom: end.bottom },
+          box.width,
+          box.height,
+          { gap: 6 },
+        );
       }
 
       const anchor = rects[rects.length - 1];
@@ -1207,13 +2345,27 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       const preview = doc.createElement("span");
       preview.className = "pa-preview";
       preview.textContent = annotation.comment || annotation.selectedText;
-      setStyles(preview, { position: "absolute", bottom: "calc(100% + 10px)",
+      setStyles(preview, {
+        position: "absolute",
+        bottom: "calc(100% + 10px)",
         left: clamp(anchor.right, 158, Math.max(158, win.innerWidth - 158)) - badgeLeft + "px",
-        transform: "translateX(-50%)", maxWidth: "min(294px, 90vw)", width: "max-content",
-        padding: "5px 9px", borderRadius: "8px", border: "1px solid " + palette.border,
-        color: palette.foreground, backgroundColor: palette.surface, boxShadow: palette.shadow,
-        whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", fontSize: "13px",
-        lineHeight: "19px", fontWeight: "400", pointerEvents: "none" });
+        transform: "translateX(-50%)",
+        maxWidth: "min(294px, 90vw)",
+        width: "max-content",
+        padding: "5px 9px",
+        borderRadius: "8px",
+        border: "1px solid " + palette.border,
+        color: palette.foreground,
+        backgroundColor: palette.surface,
+        boxShadow: palette.shadow,
+        whiteSpace: "nowrap",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        fontSize: "13px",
+        lineHeight: "19px",
+        fontWeight: "400",
+        pointerEvents: "none",
+      });
       badge.appendChild(preview);
       badge.className += " pa-bubble";
       setStyles(badge, {
@@ -1268,6 +2420,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     closeSelectionPill(true);
     closeCommentBar(true);
     closeHoverCard(true);
+    closeBookmarkPopover(true);
     if (editingBadgeId === annotation.id && badgeCardEl) {
       closeBadgeCard();
       return;
@@ -1275,7 +2428,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     closeBadgeCard(true);
     editingBadgeId = annotation.id;
 
-    const palette = getPalette(store);
+    const palette = getPalette(store, bookmarkStore);
     const card = doc.createElement("div");
     card.setAttribute(UI_ATTR, "true");
     card.className = "pa-anim-card-in";
@@ -1323,8 +2476,14 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     const cancelBtn = doc.createElement("button");
     cancelBtn.setAttribute("type", "button");
     cancelBtn.textContent = "Cancel";
-    setStyles(cancelBtn, { borderRadius: "16px", border: "1px solid " + palette.border,
-      background: "transparent", color: palette.foreground, padding: "5px 10px", cursor: "pointer" });
+    setStyles(cancelBtn, {
+      borderRadius: "16px",
+      border: "1px solid " + palette.border,
+      background: "transparent",
+      color: palette.foreground,
+      padding: "5px 10px",
+      cursor: "pointer",
+    });
     cancelBtn.addEventListener("click", () => closeBadgeCard());
     deleteBtn.style.marginRight = "auto";
     deleteBtn.style.color = palette.foregroundMuted;
@@ -1356,11 +2515,12 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       gap: "8px",
     });
 
-    const saveComment = () => pictures.save(images => {
-      if (badgeCardEl !== card) return;
-      store.updateAnnotation(agentId, annotation.id, textarea.value ?? "", images);
-      closeBadgeCard();
-    });
+    const saveComment = () =>
+      pictures.save((images) => {
+        if (badgeCardEl !== card) return;
+        store.updateAnnotation(agentId, annotation.id, textarea.value ?? "", images);
+        closeBadgeCard();
+      });
 
     const saveBtn = doc.createElement("button");
     saveBtn.setAttribute(UI_ATTR, "true");
@@ -1400,7 +2560,11 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     if (!badgeRect) {
       const quote = doc.createElement("div");
       quote.textContent = `#${indexNumber} · Original text unavailable: “${annotation.selectedText.slice(0, 96)}”`;
-      setStyles(quote, { color: palette.foregroundMuted, fontSize: "12px", overflowWrap: "anywhere" });
+      setStyles(quote, {
+        color: palette.foregroundMuted,
+        fontSize: "12px",
+        overflowWrap: "anywhere",
+      });
       card.appendChild(quote);
     }
     card.appendChild(textarea);
@@ -1425,10 +2589,11 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     closeSelectionPill(true);
     closeBadgeCard(true);
     closeHoverCard(true);
+    closeBookmarkPopover(true);
     closeCommentBar(true);
 
     pendingDraft = draft;
-    const palette = getPalette(store);
+    const palette = getPalette(store, bookmarkStore);
 
     const bar = doc.createElement("div");
     bar.setAttribute(UI_ATTR, "true");
@@ -1493,23 +2658,24 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     };
     input.addEventListener("input", autoResize);
 
-    const submit = () => pictures.save(images => {
-      if (pendingDraft !== draft) return;
-      const current = pendingDraft;
-      const created = store.addAnnotation({
-        agentId: current.agentId,
-        selectedText: current.selectedText,
-        comment: input.value ?? "",
-        images,
-        contextBefore: current.contextBefore,
-        contextAfter: current.contextAfter,
+    const submit = () =>
+      pictures.save((images) => {
+        if (pendingDraft !== draft) return;
+        const current = pendingDraft;
+        const created = store.addAnnotation({
+          agentId: current.agentId,
+          selectedText: current.selectedText,
+          comment: input.value ?? "",
+          images,
+          contextBefore: current.contextBefore,
+          contextAfter: current.contextAfter,
+        });
+        rememberPosition(created, current.range);
+        rangesByAnnotationId.set(created.id, current.range);
+        closeCommentBar();
+        const sel = win.getSelection();
+        sel?.removeAllRanges();
       });
-      rememberPosition(created, current.range);
-      rangesByAnnotationId.set(created.id, current.range);
-      closeCommentBar();
-      const sel = win.getSelection();
-      sel?.removeAllRanges();
-    });
 
     const submitBtn = doc.createElement("button");
     submitBtn.setAttribute(UI_ATTR, "true");
@@ -1562,7 +2728,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     bar.appendChild(field);
     bar.appendChild(submitBtn);
 
-    // Left-align the comment bar with the start of the selected text (clamped to viewport).
     const anchorRect = getRangeAnchorRect(draft.range);
     positionFloatingAboveRect(bar, anchorRect, 368, 48, { gap: 10, align: "left" });
     floatingLayer.appendChild(bar);
@@ -1575,13 +2740,53 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     }, 0);
   }
 
+  async function saveSelectionAsBookmark(draft: PendingDraft): Promise<boolean> {
+    if (!bookmarkStore) return false;
+    closeSelectionPill(true);
+    const clonedRange = draft.range.cloneRange();
+
+    let optimisticId: string | null = null;
+    try {
+      const saved = await bookmarkStore.addBookmark(
+        {
+          agentId: draft.agentId,
+          selectedText: draft.selectedText,
+          contextBefore: draft.contextBefore,
+          contextAfter: draft.contextAfter,
+          scrollTop: draft.scrollTop,
+          scrollHeight: draft.scrollHeight,
+          scrollRatio: draft.scrollRatio,
+        },
+        (optimistic) => {
+          optimisticId = optimistic.id;
+          rangesByBookmarkId.set(optimistic.id, clonedRange);
+          win.getSelection()?.removeAllRanges();
+          scheduleRenderOverlays();
+        },
+      );
+      if (optimisticId && optimisticId !== saved.id) {
+        rangesByBookmarkId.delete(optimisticId);
+      }
+      rangesByBookmarkId.set(saved.id, clonedRange);
+      scheduleRenderOverlays();
+      return true;
+    } catch {
+      if (optimisticId) {
+        rangesByBookmarkId.delete(optimisticId);
+      }
+      scheduleRenderOverlays();
+      return false;
+    }
+  }
+
   function showSelectionPill(draft: PendingDraft): void {
     closeSelectionPill(true);
     if (commentBarEl || badgeCardEl) return;
 
-    const palette = getPalette(store);
+    const palette = getPalette(store, bookmarkStore);
     const pill = doc.createElement("div");
     pill.setAttribute(UI_ATTR, "true");
+    pill.setAttribute(SELECTION_PILL_ATTR, "true");
     pill.className = "pa-anim-pill-in";
     setStyles(pill, {
       position: "fixed",
@@ -1596,23 +2801,64 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       userSelect: "none",
     });
 
-    const createPillButton = (label: string, onTrigger: () => void): WebElement => {
+    const createPillDivider = (): WebElement => {
+      const divider = doc.createElement("div");
+      divider.setAttribute(UI_ATTR, "true");
+      setStyles(divider, {
+        width: "1px",
+        height: "18px",
+        backgroundColor: palette.border,
+        flexShrink: "0",
+      });
+      return divider;
+    };
+
+    const createPillButton = (
+      label: string,
+      onTrigger: () => void,
+      options?: { iconSvg?: string; iconColor?: string; title?: string; ariaLabel?: string },
+    ): WebElement => {
       const btn = doc.createElement("button");
       btn.setAttribute(UI_ATTR, "true");
       btn.setAttribute("type", "button");
-      btn.textContent = label;
+      if (options?.title) btn.title = options.title;
+      if (options?.ariaLabel) btn.setAttribute("aria-label", options.ariaLabel);
       setStyles(btn, {
         border: "none",
         background: "transparent",
         color: palette.foreground,
         fontSize: "13px",
         fontWeight: "500",
-        padding: "8px 14px",
+        padding: options?.iconSvg ? "8px 13px 8px 11px" : "8px 14px",
         cursor: "pointer",
         whiteSpace: "nowrap",
         fontFamily: "inherit",
+        display: "inline-flex",
+        alignItems: "center",
+        gap: "6px",
         transition: "background-color 120ms ease",
       });
+
+      if (options?.iconSvg) {
+        const iconSpan = doc.createElement("span");
+        iconSpan.setAttribute(UI_ATTR, "true");
+        iconSpan.innerHTML = options.iconSvg;
+        setStyles(iconSpan, {
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          color: options.iconColor ?? palette.foreground,
+          flexShrink: "0",
+        });
+        const labelSpan = doc.createElement("span");
+        labelSpan.setAttribute(UI_ATTR, "true");
+        labelSpan.textContent = label;
+        btn.appendChild(iconSpan);
+        btn.appendChild(labelSpan);
+      } else {
+        btn.textContent = label;
+      }
+
       btn.addEventListener("mouseenter", () => {
         btn.style.backgroundColor = palette.surfaceHover;
       });
@@ -1635,15 +2881,6 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       openCommentBarForDraft(draft);
     });
 
-    const divider = doc.createElement("div");
-    divider.setAttribute(UI_ATTR, "true");
-    setStyles(divider, {
-      width: "1px",
-      height: "18px",
-      backgroundColor: palette.border,
-      flexShrink: "0",
-    });
-
     const quickBtn = createPillButton("Quick add", () => {
       const created = store.addAnnotation({
         agentId: draft.agentId,
@@ -1659,17 +2896,35 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     });
 
     pill.appendChild(addBtn);
-    pill.appendChild(divider);
+    pill.appendChild(createPillDivider());
     pill.appendChild(quickBtn);
 
+    if (bookmarkStore) {
+      const bookmarkBtn = createPillButton(
+        "Bookmark",
+        () => {
+          void saveSelectionAsBookmark(draft);
+        },
+        {
+          iconSvg: BOOKMARK_SVG,
+          iconColor: palette.amberStrong,
+          title: "Bookmark passage (Alt+Shift+B)",
+          ariaLabel: "Bookmark selected text",
+        },
+      );
+      pill.appendChild(createPillDivider());
+      pill.appendChild(bookmarkBtn);
+    }
+
     const anchorRect = getRangeAnchorRect(draft.range);
-    positionFloatingAboveRect(pill, anchorRect, 206, 36, { gap: 10, align: "left" });
+    const estimatedWidth = bookmarkStore ? 316 : 206;
+    positionFloatingAboveRect(pill, anchorRect, estimatedWidth, 36, { gap: 10, align: "left" });
     floatingLayer.appendChild(pill);
     selectionPillEl = pill;
   }
 
   function captureCurrentSelectionDraft(): PendingDraft | null {
-    const agentId = store.resolveFocusedAgentId();
+    const agentId = resolveFocusedAgentId();
     if (!agentId) return null;
 
     const sel = win.getSelection();
@@ -1691,12 +2946,29 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
     if (rect.width < 1 && rect.height < 1) return null;
 
     const ctx = extractSelectionContext(range);
+    const scroller =
+      findScrollContainer(win, range.commonAncestorContainer) ?? resolveActiveScroller();
+
+    let scrollTop: number | undefined;
+    let scrollHeight: number | undefined;
+    let scrollRatio: number | undefined;
+    if (scroller) {
+      lastKnownScroller = scroller;
+      scrollTop = scroller.scrollTop;
+      scrollHeight = scroller.scrollHeight;
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      scrollRatio = maxScroll > 0 ? clamp(scroller.scrollTop / maxScroll, 0, 1) : 0;
+    }
+
     return {
       agentId,
       range: range.cloneRange(),
       selectedText,
       contextBefore: ctx.contextBefore,
       contextAfter: ctx.contextAfter,
+      scrollTop,
+      scrollHeight,
+      scrollRatio,
     };
   }
 
@@ -1722,7 +2994,13 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   }
 
   const onMouseUp = (ev: WebEvent) => {
-    if (nodeToElement(ev.target)?.closest(`[${UI_ATTR}="true"]`)) return;
+    const targetEl = nodeToElement(ev.target);
+    if (
+      targetEl?.closest(`[${UI_ATTR}="true"]`) ||
+      targetEl?.closest(`[${BOOKMARK_UI_ATTR}="true"]`)
+    ) {
+      return;
+    }
     scheduleSelectionCheck(30);
   };
 
@@ -1735,7 +3013,7 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   const onKeyDown = (ev: WebEvent) => {
     if (ev.key === "Escape") {
       ++jumpRequest;
-      if (commentBarEl || badgeCardEl || selectionPillEl || hoverCardEl) {
+      if (commentBarEl || badgeCardEl || selectionPillEl || hoverCardEl || bookmarkPopoverEl) {
         closeAllPopovers();
       }
       return;
@@ -1752,17 +3030,42 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
         ev.preventDefault();
         openCommentBarForDraft(draft);
       }
+      return;
+    }
+    if (bookmarkStore) {
+      const isAltShiftB = Boolean(
+        ev.altKey &&
+          ev.shiftKey &&
+          !ev.ctrlKey &&
+          !ev.metaKey &&
+          (ev.key === "b" || ev.key === "B"),
+      );
+      if (isAltShiftB) {
+        const draft = captureCurrentSelectionDraft();
+        if (draft) {
+          ev.preventDefault();
+          void saveSelectionAsBookmark(draft);
+        }
+      }
     }
   };
 
   const onMouseDown = (ev: WebEvent) => {
     ++jumpRequest;
-    const insideOverlay = Boolean(nodeToElement(ev.target)?.closest(`[${UI_ATTR}="true"]`));
-    if (insideOverlay) return;
-    if (commentBarEl) closeCommentBar();
-    if (badgeCardEl) closeBadgeCard();
-    if (selectionPillEl) closeSelectionPill();
-    if (hoverCardEl) closeHoverCard();
+    const targetEl = nodeToElement(ev.target);
+    const insideBookmarkUi = Boolean(targetEl?.closest(`[${BOOKMARK_UI_ATTR}="true"]`));
+    const insideAnnotationUi =
+      Boolean(targetEl?.closest(`[${UI_ATTR}="true"]`)) && !insideBookmarkUi;
+
+    if (!insideAnnotationUi) {
+      if (commentBarEl) closeCommentBar();
+      if (badgeCardEl) closeBadgeCard();
+      if (selectionPillEl) closeSelectionPill();
+      if (hoverCardEl) closeHoverCard();
+    }
+    if (!insideBookmarkUi && bookmarkPopoverEl) {
+      closeBookmarkPopover();
+    }
   };
 
   const onSelectionChange = () => {
@@ -1774,7 +3077,13 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   };
 
   const onScrollOrResize = (ev: WebEvent) => {
-    if (nodeToElement(ev.target)?.closest(`[${UI_ATTR}="true"]`)) return;
+    const targetEl = nodeToElement(ev.target);
+    if (
+      targetEl?.closest(`[${UI_ATTR}="true"]`) ||
+      targetEl?.closest(`[${BOOKMARK_UI_ATTR}="true"]`)
+    ) {
+      return;
+    }
     if (selectionPillEl) {
       closeSelectionPill(true);
     }
@@ -1790,12 +3099,50 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
   doc.addEventListener("scroll", onScrollOrResize, true);
   win.addEventListener("resize", onScrollOrResize, false);
 
+  let mutationObserver: WebMutationObserver | null = null;
+  if (bookmarkStore && typeof win.MutationObserver === "function" && doc.body) {
+    try {
+      mutationObserver = new win.MutationObserver((records) => {
+        if (disposed) return;
+        const hasExternalMutation = records.some((rec) => {
+          const el = nodeToElement(rec.target);
+          return (
+            !el?.closest(`[${UI_ATTR}="true"]`) &&
+            !el?.closest(`[${BOOKMARK_UI_ATTR}="true"]`)
+          );
+        });
+        if (!hasExternalMutation) return;
+        if (mutationTimer !== null) return;
+        mutationTimer = win.setTimeout(() => {
+          mutationTimer = null;
+          scheduleRenderOverlays();
+        }, 120);
+      });
+      mutationObserver.observe(doc.body, {
+        childList: true,
+        subtree: true,
+        characterData: false,
+      });
+    } catch {
+      mutationObserver = null;
+    }
+  }
+
   const unsubStore = store.subscribe(() => {
     scheduleRenderOverlays();
   });
   const unsubTheme = store.subscribeTheme(() => {
     scheduleRenderOverlays();
   });
+  const unsubBookmarkStore = bookmarkStore?.subscribe(() => {
+    scheduleRenderOverlays();
+  });
+  const unsubBookmarkTheme = bookmarkStore?.subscribeTheme(() => {
+    scheduleRenderOverlays();
+  });
+  const unsubJump = bookmarkStore?.registerJumpHandler((agentId, bookmarkId) =>
+    jumpToBookmark(agentId, bookmarkId),
+  );
 
   scheduleRenderOverlays();
 
@@ -1806,20 +3153,41 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       openCommentBarForDraft(draft, initialComment);
       return true;
     },
+    async bookmarkCurrentSelection(): Promise<boolean> {
+      const draft = captureCurrentSelectionDraft();
+      if (!draft) return false;
+      return saveSelectionAsBookmark(draft);
+    },
+    jumpToBookmark,
     refresh(): void {
       scheduleRenderOverlays();
     },
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      cancelBookmarkPopoverCloseTimer();
+      if (bookmarkPopoverFeedbackTimer !== null) {
+        win.clearTimeout(bookmarkPopoverFeedbackTimer);
+        bookmarkPopoverFeedbackTimer = null;
+      }
+      if (pulseTimer !== null) {
+        win.clearTimeout(pulseTimer);
+        pulseTimer = null;
+      }
       if (selectionTimer !== null) {
         win.clearTimeout(selectionTimer);
         selectionTimer = null;
+      }
+      if (mutationTimer !== null) {
+        win.clearTimeout(mutationTimer);
+        mutationTimer = null;
       }
       if (rafId !== null) {
         win.cancelAnimationFrame(rafId);
         rafId = null;
       }
+      mutationObserver?.disconnect();
+      mutationObserver = null;
       doc.removeEventListener("focusin", scheduleRenderOverlays, true);
       doc.removeEventListener("mouseup", onMouseUp, true);
       doc.removeEventListener("mousedown", onMouseDown, true);
@@ -1828,10 +3196,15 @@ export function startWebAnnotationOverlay(store: AnnotationStore): WebAnnotation
       doc.removeEventListener("selectionchange", onSelectionChange, false);
       doc.removeEventListener("scroll", onScrollOrResize, true);
       win.removeEventListener("resize", onScrollOrResize, false);
+      unsubJump?.();
+      unsubBookmarkStore?.();
+      unsubBookmarkTheme?.();
       unsubStore();
       unsubTheme();
       rangesByAnnotationId.clear();
       animatedBadgeIds.clear();
+      rangesByBookmarkId.clear();
+      animatedTickIds.clear();
       cards.dispose();
       root.remove();
     },
