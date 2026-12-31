@@ -17,7 +17,7 @@ const traySelector = '[data-testid="composer-attachment-tray"]';
 const icon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 4h12q3 0 3 3v9q0 3-3 3h-3l-3 3-3-3H6q-3 0-3-3V7q0-3 3-3Z"/><path d="M8 9h8m-8 4h5"/></svg>';
 
 export const cardStyles = `
-.pa-cards {display:flex;align-items:center;gap:8px;padding:5px 0;min-width:0;width:100%;box-sizing:border-box}
+.pa-cards {display:flex;align-items:center;gap:8px;padding:5px 0 0;min-width:0;width:100%;box-sizing:border-box}
 .pa-cards button,.pa-clear{font:inherit;color:inherit;cursor:pointer;background:none;border:none}
 .pa-cards .pa-tile {position:relative;min-width:0;flex:none;max-width:min(234px,calc(100% - 54px))}
 .pa-cards .pa-open{display:flex;align-items:flex-start;gap:6px;text-align:left;width:100%;box-sizing:border-box;padding:7px 10px;border-radius:11px;border:1px solid var(--pa-border);background:var(--pa-bg);font-size:13px;line-height:18px}
@@ -76,7 +76,16 @@ export function createCardRow(
     const tray = pill?.closest<HTMLElement>(traySelector);
     if (!tray || !pill) return reset();
     const line = pill.closest<HTMLElement>('[data-testid="attachment-line"]');
-    const target = line && line.children.length === 1 && line.firstElementChild === pill ? line : pill;
+    // Paseo wraps the pills in AttachmentChips inside a fixed-height line.
+    // Collapse the line only if this pill is its sole content at every level.
+    let target = pill;
+    if (line) {
+      let node = pill;
+      while (node !== line && node.parentElement?.children.length === 1) {
+        node = node.parentElement;
+      }
+      if (node === line) target = line;
+    }
     if (replaced !== target || row?.parentElement !== tray) {
       reset();
       replaced = target;

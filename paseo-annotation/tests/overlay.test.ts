@@ -90,7 +90,17 @@ it("hides highlights and badges on New workspace and restores the original sessi
     tray.clientWidth = 600;
     const pill = element("div");
     pill.textContent = "4 annotations";
-    pill.closest = selector => selector.includes("attachment-tray") ? tray : null;
+    const line = element("div");
+    const chips = element("div");
+    tray.append(line);
+    line.append(chips);
+    chips.append(pill);
+    const replaced = new Set();
+    for (const el of [line, pill]) {
+      el.setAttribute = key => { if (key === "data-pa-replaced") replaced.add(el); };
+      el.removeAttribute = key => { if (key === "data-pa-replaced") replaced.delete(el); };
+    }
+    pill.closest = selector => selector.includes("attachment-tray") ? tray : line;
     document.querySelectorAll = () => [pill];
     const scroll = element("div");
     Object.assign(scroll, { scrollTop: 1000, clientHeight: 500, scrollHeight: 3000,
@@ -100,6 +110,18 @@ it("hides highlights and badges on New workspace and restores the original sessi
       store.addAnnotation({agentId:"a",selectedText:"quote",comment});
     }
     check(4);
+    expect(replaced.has(line)).toBe(true);
+    const file = element("div");
+    chips.append(file);
+    overlay.refresh();
+    check(4);
+    expect(replaced.has(line)).toBe(false);
+    expect(replaced.has(pill)).toBe(true);
+    file.remove();
+    overlay.refresh();
+    check(4);
+    expect(replaced.has(line)).toBe(true);
+    expect(replaced.has(pill)).toBe(false);
     const row = tray.children[0];
     const more = row.children.at(-1);
     expect(more.textContent).toBe("+1");
